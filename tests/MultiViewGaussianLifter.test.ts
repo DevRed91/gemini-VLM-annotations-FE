@@ -5,9 +5,9 @@ import * as THREE from "three";
 
 import { captureViewSnapshot, projectSnapshotPoint, type ViewSnapshot } from "../src/viewer/ViewSnapshot.ts";
 
-const { liftMultiViewGaussians, sampleMaskInterior } = await import("../src/segmentation/multiViewGaussianLifter.ts");
+const { liftMultiViewGaussians, sampleMaskInterior, decideCandidate, scoreCandidate } = await import("../src/segmentation/multiViewGaussianLifter.ts");
 const { SplatMesh } = (await import("./helpers/fakeSpark.ts")) as typeof import("./helpers/fakeSpark.ts");
-import type { DecodedMask, LiftView, PeerViewObservation, ViewObservation } from "../src/segmentation/multiViewGaussianLifter.ts";
+import type { CandidateViewVote, DecodedMask, LiftView, PeerViewObservation, ViewObservation } from "../src/segmentation/multiViewGaussianLifter.ts";
 import type { SnapshotVector3 } from "../src/viewer/ViewSnapshot.ts";
 
 const W = 400;
@@ -609,6 +609,32 @@ describe("multi-view Gaussian lifter", () => {
     assert.equal(d.candidateCount, d.acceptedCount + d.rejectedBackgroundCount + d.rejectedPeerCount + d.rejectedScaleCount + d.rejectedFloorCount + d.rejectedInsufficientVotesCount);
   });
 
+  const liftDining = async (scene: ReturnType<typeof buildDiningScene>, consensus: "unanimous" | "scored") => {
+    const { views, peerObjects } = diningViews(scene);
+    return new Set(
+      (await liftMultiViewGaussians({ splat: scene.splat as never, worldGeneration: GEN, views, peerObjects, options: { consensus } })).indices,
+    );
+  };
+
+  test("dining scene under consensus 'scored': the whole tabletop stays and everything unanimous accepted is kept", async () => {
+    const scene = buildDiningScene();
+    const unanimous = await liftDining(scene, "unanimous");
+    const scored = await liftDining(scene, "scored");
+    for (const i of scene.tabletopIdx) assert.ok(scored.has(i), `tabletop splat ${i} should be selected`);
+    for (const i of unanimous) assert.ok(scored.has(i), `unanimous-accepted splat ${i} should stay under scored`);
+  });
+
+  test("dining scene under consensus 'scored': tabletop kept; chairs and legs excluded (a single back-rim floor splat is tolerated)", async () => {
+    const scene = buildDiningScene();
+    const unanimous = await liftDining(scene, "unanimous");
+    const scored = await liftDining(scene, "scored");
+    for (const i of scene.tabletopIdx) assert.ok(scored.has(i), `tabletop splat ${i} should be selected`);
+    for (const i of scene.legIdx) if (!unanimous.has(i)) assert.ok(!scored.has(i), `leg splat ${i} must not be re-admitted`);
+    const readmittedFloor = scene.floorIdx.filter((i) => !unanimous.has(i) && scored.has(i));
+    assert.ok(readmittedFloor.length <= 1, `at most the back-rim floor splat may be re-admitted, got ${readmittedFloor.length}`);
+    for (const i of [...scene.seatIdx, ...scene.backrestIdx]) assert.ok(!scored.has(i), `chair splat ${i} must not be admitted`);
+  });
+
   test("adaptive depth tolerance is floored at 2.5x the median primitive size so grazing views do not abstain", async () => {
     const radius = 0.3; // large enough that the floor exceeds the 0.25 zero-variance fallback and the 1.5x floor (0.45)
     const points: P[] = [];
@@ -712,6 +738,204 @@ describe("multi-view Gaussian lifter", () => {
     const splat = buildSplat();
     splat.enableLod = true;
     await assert.rejects(run(splat, observations(splat)), /non-LOD/);
+  });
+});
+
+describe("decideCandidate (unanimous Stage B decision)", () => {
+  const vote = (status: CandidateViewVote["status"], maskCoverage = status === "positive" ? 1 : 0): CandidateViewVote =>
+    ({ status, maskCoverage, depthResidual: 0, depthTolerance: 0.25 });
+  const decide = (views: CandidateViewVote[], minPositiveVotes = 1) =>
+    decideCandidate({ opacity: 1, views }, { minPositiveVotes });
+
+  test("unanimous positive views are accepted", () => {
+    assert.deepEqual(decide([vote("positive"), vote("positive"), vote("positive")]), {
+      outcome: "accept", positive: 3, penalties: 0, peerVotes: 0,
+    });
+  });
+
+  test("a single background view vetoes despite other positive views", () => {
+    const decision = decide([vote("positive"), vote("positive"), vote("background")]);
+    assert.equal(decision.outcome, "background");
+    assert.equal(decision.penalties, 1);
+  });
+
+  test("peer votes reject only on a strict majority of positives", () => {
+    assert.equal(decide([vote("peer"), vote("peer"), vote("positive")]).outcome, "peer");
+    // Tie: peers do not win, so the candidate is accepted.
+    assert.equal(decide([vote("peer"), vote("positive")]).outcome, "accept");
+    // Peer majority is checked before the background veto.
+    assert.equal(decide([vote("peer"), vote("background")]).outcome, "peer");
+  });
+
+  test("abstentions (occlusion) are ignored: neither veto nor support", () => {
+    assert.equal(decide([vote("positive"), vote("abstain"), vote("abstain")]).outcome, "accept");
+    assert.equal(decide([vote("abstain"), vote("abstain")]).outcome, "insufficient");
+  });
+
+  test("zero positive votes are rejected; minPositiveVotes is honoured", () => {
+    assert.equal(decide([]).outcome, "insufficient");
+    assert.equal(decide([vote("positive")], 2).outcome, "insufficient");
+    assert.equal(decide([vote("positive"), vote("positive")], 2).outcome, "accept");
+  });
+});
+
+describe("scoreCandidate (soft scorer)", () => {
+  const view = (status: CandidateViewVote["status"], maskCoverage: number, depthResidual = 0, extra: Partial<CandidateViewVote> = {}): CandidateViewVote =>
+    ({ status, maskCoverage, depthResidual, depthTolerance: 0.25, ...extra });
+
+  test("weights follow opacity * exp(-residual / tolerance); abstentions contribute nothing", () => {
+    const score = scoreCandidate({
+      opacity: 0.5,
+      views: [view("positive", 1, 0.25), view("abstain", 1)],
+    });
+    assert.ok(Math.abs(score.scoreTarget - 0.5 * Math.exp(-1)) < 1e-12);
+    assert.equal(score.scoreBackground, 0.05, "background starts at the default prior");
+    assert.equal(score.accept, true);
+  });
+
+  test("positive views add only target evidence: the uncovered remainder is not background evidence", () => {
+    const score = scoreCandidate({ opacity: 1, views: [view("positive", 0.6)] });
+    assert.ok(Math.abs(score.scoreTarget - 0.6) < 1e-12);
+    assert.equal(score.scoreBackground, 0.05);
+  });
+
+  test("background views add w * (1 - coverage) to the background score; the prior is configurable", () => {
+    const score = scoreCandidate({ opacity: 0.5, views: [view("background", 0.2)] }, { scoredBackgroundPrior: 0.1 });
+    assert.ok(Math.abs(score.scoreBackground - (0.1 + 0.5 * 0.8)) < 1e-12);
+    assert.equal(score.accept, false);
+  });
+
+  test("peer views credit only the owning peers and add 0 to the target", () => {
+    const peer = view("peer", 0.5, 0, { peerCoverages: [{ objectId: "a", coverage: 0.3 }] });
+    const score = scoreCandidate({ opacity: 1, views: [peer] });
+    assert.equal(score.scoreTarget, 0);
+    assert.ok(Math.abs(score.scorePeerMax - 0.3) < 1e-12);
+    assert.equal(score.accept, false);
+  });
+
+  test("the prior breaks opacity scale invariance: one weak faint view fails, the same view at full opacity passes", () => {
+    const views = [view("positive", 0.6)];
+    assert.equal(scoreCandidate({ opacity: 0.06, views }).accept, false); // 0.036 <= 0.05
+    assert.equal(scoreCandidate({ opacity: 1, views }).accept, true);
+    assert.equal(scoreCandidate({ opacity: 0.06, views: [view("positive", 1)] }).accept, true); // 0.06 > 0.05
+  });
+
+  test("negative residuals clamp to zero and a tiny tolerance is floored", () => {
+    const a = scoreCandidate({ opacity: 1, views: [view("positive", 1, -5)] });
+    assert.equal(a.scoreTarget, 1);
+    const b = scoreCandidate({ opacity: 1, views: [{ status: "positive", maskCoverage: 1, depthResidual: 1e-4, depthTolerance: 0 }] });
+    assert.ok(Math.abs(b.scoreTarget - Math.exp(-1)) < 1e-12);
+  });
+
+  test("zero positive evidence is rejected; peer score compares per-peer sums", () => {
+    assert.equal(scoreCandidate({ opacity: 1, views: [] }).accept, false);
+    const peers = (a: number, b: number) => view("peer", 0, 0, { peerCoverages: [{ objectId: "a", coverage: a }, { objectId: "b", coverage: b }] });
+    const strong = scoreCandidate({ opacity: 1, views: [view("positive", 1), peers(0.4, 0.9)] });
+    assert.equal(strong.scorePeerMax, 0.9);
+    assert.equal(strong.accept, true);
+    // Sums are per peer across views, so a consistent peer overtakes the target.
+    const owned = scoreCandidate({ opacity: 1, views: [view("positive", 1), peers(0.9, 0), peers(0.9, 0)] });
+    assert.ok(Math.abs(owned.scorePeerMax - 1.8) < 1e-12);
+    assert.equal(owned.accept, false);
+  });
+});
+
+describe("shadow diagnostics in the lifter", () => {
+  test("boundary graze: rim Gaussians strongly seen by 2 views but grazing outside the 3rd mask are vetoed, would be rescued, and indices are untouched", async () => {
+    const splat = buildSplat();
+    const full = observations(splat);
+    // Front mask shrunk by one lattice step: rim Gaussians graze outside it while side/top still see them strongly.
+    const grazing = full.map((o) => (o.view === "front" ? { ...o, mask: cubeMask(o.snapshot, 0.4) } : o));
+    const baseline = (await run(splat, full)).diagnostics;
+    const result = await run(splat, grazing);
+    const d = result.diagnostics;
+
+    assert.ok(d.rejectedBackgroundCount > 0, "the grazing front view must veto some candidates");
+    assert.ok(d.shadowWouldRescueCount > 0, "scorer should rescue vetoed candidates backed by two strong views");
+    assert.ok(d.shadowWouldRescueCount <= d.rejectedBackgroundCount + d.rejectedInsufficientVotesCount);
+    // Selection stays the unanimous one: shadow counts never leak into the outputs.
+    assert.equal(result.indices.length, d.acceptedCount);
+    assert.equal(
+      d.candidateCount,
+      d.acceptedCount + d.rejectedBackgroundCount + d.rejectedPeerCount + d.rejectedScaleCount + d.rejectedFloorCount + d.rejectedInsufficientVotesCount,
+    );
+    // No peers in this scene, so the shadow accept set is exactly accepted - wouldReject + wouldRescue.
+    assert.equal(d.shadowScoredAcceptedCount, d.acceptedCount - d.shadowWouldRejectCount + d.shadowWouldRescueCount);
+    // With full masks nothing is vetoed, so nothing can be rescued.
+    assert.equal(baseline.rejectedBackgroundCount, 0);
+    assert.equal(baseline.shadowWouldRescueCount, 0);
+    assert.ok(d.shadowWouldRescueCount > baseline.shadowWouldRescueCount);
+  });
+
+  test("clean cube: the scorer never rejects a unanimously accepted Gaussian (0 false rejections of 385)", async () => {
+    const d = (await run(buildSplat(), observations(buildSplat()))).diagnostics;
+    assert.equal(d.acceptedCount, 385);
+    assert.equal(d.shadowWouldRejectCount, 0);
+    assert.equal(d.shadowWouldRescueCount, 0);
+    assert.equal(d.shadowScoredAcceptedCount, 385);
+  });
+
+  test("faint floater: the unanimous rule cannot tell opacity apart, but consensus 'scored' rejects 0.06 floaters and keeps 1.0 ones", async () => {
+    const spots: P[] = [[0.52, 0.1, 0.2], [0.3, 0.1, 0.56], [0.1, 0.56, 0.3], [-0.2, 0.52, 0.1], [0.56, -0.2, 0.2]];
+    const floaterIndices = spots.map((_, i) => uniqueCube.length + i);
+    const lift = async (opacity: number, consensus: "unanimous" | "scored") => {
+      const splat = new SplatMesh(
+        [...uniqueCube.map((center) => ({ center })), ...spots.map((center) => ({ center, opacity }))],
+        0.08,
+      );
+      splat.updateMatrixWorld(true);
+      const result = await run(splat, observations(splat), { consensus });
+      return { selected: new Set(result.indices), d: result.diagnostics };
+    };
+    const cleanSplat = buildSplat();
+    const clean = new Set((await run(cleanSplat, observations(cleanSplat))).indices);
+    assert.equal(clean.size, 385);
+    const faintUnanimous = await lift(0.06, "unanimous");
+    const faint = await lift(0.06, "scored");
+    const opaque = await lift(1, "scored");
+    assert.equal(faint.d.candidateCount, 607, "0.06 is above minOpacity (0.05), so the floaters are candidates");
+
+    // Default rule: opacity is ignored, so the faint floaters are accepted; the scorer would reject exactly them.
+    for (const i of floaterIndices) assert.ok(faintUnanimous.selected.has(i));
+    assert.equal(faintUnanimous.d.shadowWouldRejectCount, floaterIndices.length);
+
+    for (const i of floaterIndices) assert.ok(!faint.selected.has(i), `faint floater ${i} should be rejected`);
+    for (const i of clean) assert.ok(faint.selected.has(i), `opaque cube splat ${i} should be kept alongside faint floaters`);
+    assert.equal(faint.d.acceptedCount, 385);
+
+    for (const i of floaterIndices) assert.ok(opaque.selected.has(i), `opacity-1 splat ${i} should be kept`);
+    for (const i of clean) assert.ok(opaque.selected.has(i));
+    assert.equal(opaque.d.acceptedCount, 390);
+    assert.equal(opaque.d.shadowWouldRejectCount, 0);
+  });
+
+  test("scored consensus: counts partition the candidates and invalid options are rejected", async () => {
+    const splat = buildSplat();
+    const grazing = observations(splat).map((o) => (o.view === "front" ? { ...o, mask: cubeMask(o.snapshot, 0.4) } : o));
+    const d = (await run(splat, grazing, { consensus: "scored" })).diagnostics;
+    assert.equal(
+      d.candidateCount,
+      d.acceptedCount + d.rejectedBackgroundCount + d.rejectedPeerCount + d.rejectedScaleCount + d.rejectedFloorCount + d.rejectedInsufficientVotesCount,
+    );
+    assert.equal(d.acceptedCount, d.shadowScoredAcceptedCount);
+    await assert.rejects(run(splat, grazing, { consensus: "majority" as never }), TypeError);
+    await assert.rejects(run(splat, grazing, { scoredBackgroundPrior: -1 }), RangeError);
+  });
+
+  test("boundary graze under consensus 'scored': rescues the 19 edge splats and nothing else, never the wall", async () => {
+    const splat = buildSplat();
+    const grazing = observations(splat).map((o) => (o.view === "front" ? { ...o, mask: cubeMask(o.snapshot, 0.4) } : o));
+    const unanimous = await run(splat, grazing);
+    const scored = await run(splat, grazing, { consensus: "scored" });
+    const before = new Set(unanimous.indices);
+    const after = new Set(scored.indices);
+    assert.equal(unanimous.diagnostics.shadowWouldRescueCount, 19);
+    const added = [...after].filter((i) => !before.has(i));
+    assert.equal(added.length, 19);
+    assert.ok([...before].every((i) => after.has(i)), "scored consensus keeps everything unanimous accepted");
+    for (const i of added) assert.ok(i < uniqueCube.length, `rescued splat ${i} must be a cube splat`);
+    for (const i of wallIndices) assert.ok(!after.has(i), `wall Gaussian ${i} must stay rejected`);
+    assert.equal(scored.diagnostics.shadowWouldRejectCount, 0);
   });
 });
 

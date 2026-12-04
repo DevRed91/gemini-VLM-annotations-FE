@@ -74,6 +74,14 @@ export interface MultiViewLiftOptions {
    * objects (sofa seat + backrest, shelving) to a slab. Default false.
    */
   dominantLayer?: boolean;
+  /**
+   * Stage B selection rule. `"unanimous"` (default): any background vote vetoes and peers win on a strict
+   * majority of votes. `"scored"`: opacity/depth-weighted soft evidence (`scoreCandidate`) decides, so one
+   * grazing view cannot veto a Gaussian that the other views see strongly. Shadow counters are reported in both modes.
+   */
+  consensus?: "unanimous" | "scored";
+  /** Background-score prior for the `"scored"` rule: faint Gaussians must out-score it. Default 0.05. */
+  scoredBackgroundPrior?: number;
 }
 
 export interface MultiViewLiftInput {
@@ -137,6 +145,12 @@ export interface MultiViewLiftDiagnostics {
   readonly rejectedInsufficientVotesCount: number;
   /** Candidates for which at least one view abstained because the Gaussian lies behind a target or peer surface. */
   readonly abstainedOccludedCount: number;
+  /** Candidates the soft `scoreCandidate` accepts (diagnostic under `consensus: "unanimous"`, the selection under `"scored"`). */
+  readonly shadowScoredAcceptedCount: number;
+  /** Shadow only: candidates unanimous rejected for background/insufficient votes that the scorer would accept. */
+  readonly shadowWouldRescueCount: number;
+  /** Shadow only: candidates unanimous accepted that the scorer would reject. */
+  readonly shadowWouldRejectCount: number;
   readonly durationMs: number;
 }
 
@@ -163,6 +177,8 @@ interface ResolvedOptions {
   maxPeerHitConsumptionRatio: number;
   uvLookupSpacingFactor: number;
   dominantLayer: boolean;
+  consensus: "unanimous" | "scored";
+  scoredBackgroundPrior: number;
 }
 
 function resolveOptions(options: MultiViewLiftOptions = {}): ResolvedOptions {
@@ -179,6 +195,8 @@ function resolveOptions(options: MultiViewLiftOptions = {}): ResolvedOptions {
     maxPeerHitConsumptionRatio: options.maxPeerHitConsumptionRatio ?? 0.85,
     uvLookupSpacingFactor: options.uvLookupSpacingFactor ?? 5,
     dominantLayer: options.dominantLayer ?? false,
+    consensus: options.consensus ?? "unanimous",
+    scoredBackgroundPrior: options.scoredBackgroundPrior ?? DEFAULT_SCORED_BACKGROUND_PRIOR,
   };
   if (!Number.isInteger(resolved.raysPerView) || resolved.raysPerView < 1) {
     throw new RangeError("raysPerView must be a positive integer");
@@ -214,6 +232,12 @@ function resolveOptions(options: MultiViewLiftOptions = {}): ResolvedOptions {
     throw new RangeError("uvLookupSpacingFactor must be finite and positive");
   }
   if (typeof resolved.dominantLayer !== "boolean") throw new TypeError("dominantLayer must be a boolean");
+  if (resolved.consensus !== "unanimous" && resolved.consensus !== "scored") {
+    throw new TypeError('consensus must be "unanimous" or "scored"');
+  }
+  if (!Number.isFinite(resolved.scoredBackgroundPrior) || resolved.scoredBackgroundPrior < 0) {
+    throw new RangeError("scoredBackgroundPrior must be finite and non-negative");
+  }
   return resolved;
 }
 
@@ -424,6 +448,111 @@ interface GaussianCandidate {
   readonly verticalScale: number;
   /** Largest one-sigma extent within the world XZ plane. */
   readonly horizontalScale: number;
+  /** Splat opacity as reported by the scan (already >= minOpacity). */
+  readonly opacity: number;
+}
+
+export type CandidateVoteStatus = "positive" | "background" | "peer" | "abstain";
+
+/** One view's judgement of one Gaussian candidate. */
+export interface CandidateViewVote {
+  readonly status: CandidateVoteStatus;
+  /** Target-mask coverage under the Gaussian's footprint in this view (0 when not evaluated). */
+  readonly maskCoverage: number;
+  /** Candidate depth minus the local visible-surface depth that decided this vote (0 when unknown). */
+  readonly depthResidual: number;
+  /** Depth tolerance in force for this view (scene units). */
+  readonly depthTolerance: number;
+  /** For `peer` votes: every peer that owned the candidate in this view, with its mask coverage. */
+  readonly peerCoverages?: readonly { readonly objectId: string; readonly coverage: number }[];
+}
+
+export interface CandidateVotes {
+  readonly opacity: number;
+  readonly views: readonly CandidateViewVote[];
+}
+
+export interface CandidateDecisionOptions {
+  readonly minPositiveVotes: number;
+}
+
+export interface CandidateDecision {
+  readonly outcome: "accept" | "peer" | "background" | "insufficient";
+  readonly positive: number;
+  readonly penalties: number;
+  readonly peerVotes: number;
+}
+
+/**
+ * Unanimous Stage B acceptance. Peer ownership wins on a strict majority of
+ * the votes cast; otherwise any background vote vetoes; otherwise the
+ * candidate needs `minPositiveVotes` positive views. Abstentions are ignored.
+ */
+export function decideCandidate(votes: CandidateVotes, options: CandidateDecisionOptions): CandidateDecision {
+  let positive = 0;
+  let penalties = 0;
+  let peerVotes = 0;
+  for (const view of votes.views) {
+    if (view.status === "positive") positive++;
+    else if (view.status === "background") penalties++;
+    else if (view.status === "peer") peerVotes++;
+  }
+  let outcome: CandidateDecision["outcome"];
+  if (peerVotes > positive) outcome = "peer";
+  else if (penalties > 0) outcome = "background";
+  else if (positive < options.minPositiveVotes) outcome = "insufficient";
+  else outcome = "accept";
+  return { outcome, positive, penalties, peerVotes };
+}
+
+export interface CandidateScore {
+  readonly scoreTarget: number;
+  readonly scoreBackground: number;
+  readonly scorePeerMax: number;
+  readonly accept: boolean;
+}
+
+const DEFAULT_SCORED_BACKGROUND_PRIOR = 0.05;
+
+/**
+ * Soft scorer: opacity- and depth-residual-weighted evidence summed over unoccluded views.
+ * - positive view: `w * maskCoverage` supports the target. The uncovered remainder is NOT counted
+ *   against it (a Gaussian grazing a mask edge is not background evidence).
+ * - background view: `w * (1 - maskCoverage)` counts against the target.
+ * - peer view: each owning peer accumulates `w * coverage`; the target earns nothing.
+ * `scoreBackground` starts at `scoredBackgroundPrior`, which breaks opacity scale invariance: a faint
+ * Gaussian with weak coverage cannot cancel its own score against itself and must clear the prior.
+ * Accepts when `scoreTarget > scoreBackground && scoreTarget >= scorePeerMax`.
+ */
+export function scoreCandidate(
+  votes: CandidateVotes,
+  options: { readonly scoredBackgroundPrior?: number } = {},
+): CandidateScore {
+  let scoreTarget = 0;
+  let scoreBackground = options.scoredBackgroundPrior ?? DEFAULT_SCORED_BACKGROUND_PRIOR;
+  const peerSums = new Map<string, number>();
+  for (const view of votes.views) {
+    if (view.status === "abstain") continue;
+    const weight = votes.opacity * Math.exp(-Math.max(0, view.depthResidual) / Math.max(view.depthTolerance, 1e-4));
+    if (view.status === "positive") {
+      scoreTarget += weight * view.maskCoverage;
+    } else if (view.status === "background") {
+      scoreBackground += weight * (1 - view.maskCoverage);
+    } else {
+      // Peer-owned view: evidence belongs to the owning peer(s) only; the target earns nothing here.
+      for (const peer of view.peerCoverages ?? []) {
+        peerSums.set(peer.objectId, (peerSums.get(peer.objectId) ?? 0) + weight * peer.coverage);
+      }
+    }
+  }
+  let scorePeerMax = 0;
+  for (const sum of peerSums.values()) scorePeerMax = Math.max(scorePeerMax, sum);
+  return {
+    scoreTarget,
+    scoreBackground,
+    scorePeerMax,
+    accept: scoreTarget > scoreBackground && scoreTarget >= scorePeerMax,
+  };
 }
 
 function quantile(values: readonly number[], q: number): number {
@@ -949,6 +1078,9 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
       depthToleranceByView,
       rejectedInsufficientVotesCount: 0,
       abstainedOccludedCount: 0,
+      shadowScoredAcceptedCount: 0,
+      shadowWouldRescueCount: 0,
+      shadowWouldRejectCount: 0,
       durationMs: performance.now() - start,
       ...extra,
     },
@@ -994,6 +1126,7 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
       maxScale: primitive.maxScale,
       verticalScale: sigma.vertical,
       horizontalScale: sigma.horizontal,
+      opacity: alpha,
     });
   });
 
@@ -1096,11 +1229,12 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
   let rejectedPeer = 0;
   let rejectedInsufficient = 0;
   let abstainedOccluded = 0;
+  let scoredAccepted = 0;
+  let shadowWouldRescue = 0;
+  let shadowWouldReject = 0;
   for (const candidate of scaleEligible) {
     const { x, y, z } = candidate.center;
-    let positive = 0;
-    let penalties = 0;
-    let peerVotes = 0;
+    const views: CandidateViewVote[] = [];
     let occluded = false;
     const candidateOnUpperSlab = onUpperSlab(y);
     // Candidate-to-surface distances are view-independent (target and each peer's
@@ -1136,16 +1270,20 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
       // The candidate's own view-axis depth is compared with the local surface of
       // the target and of each peer at the candidate's pixel.
       const nearest = sampleNearest(state.samples, u, v, state.lookupRadius);
-      if (nearest && depth - nearest.depth > tolerance) {
+      const targetResidual = nearest ? depth - nearest.depth : 0;
+      if (nearest && targetResidual > tolerance) {
         occluded = true; // behind this view's visible target surface: abstain
+        views.push({ status: "abstain", maskCoverage: 0, depthResidual: targetResidual, depthTolerance: tolerance });
         continue;
       }
       const sigma = projectedSigma(state, candidate.covarianceWorld, clip);
 
       let behindPeer = false;
-      let ownedByPeer = false;
+      const owningPeers: { objectId: string; coverage: number }[] = [];
+      let peerResidual = 0;
       for (const peer of peersByView.get(state.view) ?? []) {
-        if (maskCoverage(peer.mask, u, v, sigma.u, sigma.v) < 0.25) continue;
+        const peerCoverage = maskCoverage(peer.mask, u, v, sigma.u, sigma.v);
+        if (peerCoverage < 0.25) continue;
         const peerSurface = sampleFrontMost(peer.samples, u, v, peer.lookupRadius);
         if (!peerSurface) continue;
         // A peer whose surface lies below the upper support plane (a tucked-in chair
@@ -1156,34 +1294,67 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
         else if (
           Math.abs(depth - peerSurface.depth) <= tolerance &&
           closerToPeerThanTarget(peer.objectId)
-        ) ownedByPeer = true;
+        ) {
+          if (owningPeers.length === 0) peerResidual = depth - peerSurface.depth;
+          owningPeers.push({ objectId: peer.objectId, coverage: peerCoverage });
+        }
       }
       if (behindPeer) {
         occluded = true; // occlusion by a peer is not evidence either way: abstain
+        views.push({ status: "abstain", maskCoverage: 0, depthResidual: targetResidual, depthTolerance: tolerance });
         continue;
       }
-      if (ownedByPeer) {
-        peerVotes++;
+      const targetCoverage = maskCoverage(state.mask, u, v, sigma.u, sigma.v);
+      if (owningPeers.length > 0) {
+        views.push({
+          status: "peer",
+          maskCoverage: targetCoverage,
+          depthResidual: peerResidual,
+          depthTolerance: tolerance,
+          peerCoverages: owningPeers,
+        });
         continue;
       }
 
-      const targetCoverage = maskCoverage(state.mask, u, v, sigma.u, sigma.v);
       if (!nearest) {
         // No target probe within the UV cap: visibility cannot be verified, so a
         // foreground landing abstains; a background landing still counts against it.
-        if (targetCoverage >= 0.25) continue;
-        penalties++;
+        views.push({
+          status: targetCoverage >= 0.25 ? "abstain" : "background",
+          maskCoverage: targetCoverage,
+          depthResidual: 0,
+          depthTolerance: tolerance,
+        });
         continue;
       }
-      if (targetCoverage >= 0.25) positive++;
-      else penalties++;
+      views.push({
+        status: targetCoverage >= 0.25 ? "positive" : "background",
+        maskCoverage: targetCoverage,
+        depthResidual: targetResidual,
+        depthTolerance: tolerance,
+      });
     }
     if (occluded) abstainedOccluded++;
     // Peer ownership is decided per view and only wins on a strict majority of
     // the votes cast, so one noisy peer view cannot override the other views.
-    if (peerVotes > positive) rejectedPeer++;
-    else if (penalties > 0) rejectedBackground++;
-    else if (positive < options.minPositiveVotes) rejectedInsufficient++;
+    const votes: CandidateVotes = { opacity: candidate.opacity, views };
+    const decision = decideCandidate(votes, options);
+    const scored = scoreCandidate(votes, options);
+    if (scored.accept) scoredAccepted++;
+    // Shadow counters compare the two rules and are reported whichever one selects.
+    if (scored.accept && (decision.outcome === "background" || decision.outcome === "insufficient")) shadowWouldRescue++;
+    else if (!scored.accept && decision.outcome === "accept") shadowWouldReject++;
+
+    if (options.consensus === "scored") {
+      if (scored.accept) {
+        accepted.push(candidate.index);
+        acceptedCenters.push(new THREE.Vector3(x, y, z));
+      } else if (scored.scorePeerMax > scored.scoreTarget) rejectedPeer++;
+      else if (decision.penalties > 0) rejectedBackground++;
+      else rejectedInsufficient++;
+    } else if (decision.outcome === "peer") rejectedPeer++;
+    else if (decision.outcome === "background") rejectedBackground++;
+    else if (decision.outcome === "insufficient") rejectedInsufficient++;
     else {
       accepted.push(candidate.index);
       acceptedCenters.push(new THREE.Vector3(x, y, z));
@@ -1210,6 +1381,9 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
     excludedPeerViews,
     rejectedInsufficientVotesCount: rejectedInsufficient,
     abstainedOccludedCount: abstainedOccluded,
+    shadowScoredAcceptedCount: scoredAccepted,
+    shadowWouldRescueCount: shadowWouldRescue,
+    shadowWouldRejectCount: shadowWouldReject,
     depthToleranceByView,
   });
 }
