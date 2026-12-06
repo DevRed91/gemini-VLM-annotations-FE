@@ -276,6 +276,31 @@ export function obbWorldToLocal(world: OBB, object: THREE.Object3D): OBB {
   });
 }
 
+/** Apply a rigid matrix to an OBB without changing its full dimensions. */
+export function transformObb(obb: OBB, deltaMatrix: THREE.Matrix4): OBB {
+  if (!deltaMatrix || !deltaMatrix.isMatrix4 || !deltaMatrix.elements.every(Number.isFinite)) {
+    throw new TypeError("deltaMatrix must be a finite THREE.Matrix4");
+  }
+  const translation = new THREE.Vector3();
+  const rotation = new THREE.Quaternion();
+  const scale = new THREE.Vector3();
+  deltaMatrix.decompose(translation, rotation, scale);
+  if (Math.max(Math.abs(scale.x - 1), Math.abs(scale.y - 1), Math.abs(scale.z - 1)) > 1e-5) {
+    throw new RangeError("deltaMatrix must contain a rigid transform without scale");
+  }
+  return new OBB({
+    position: obb.position.clone().applyMatrix4(deltaMatrix),
+    quaternion: rotation.multiply(obb.quaternion).normalize(),
+    size: obb.size.clone(),
+  });
+}
+
+/** The center of the OBB's local -Y face, used as a floor pivot. */
+export function obbFloorBaseCenter(obb: OBB): THREE.Vector3 {
+  const localUp = new THREE.Vector3(0, 1, 0).applyQuaternion(obb.quaternion);
+  return obb.position.clone().addScaledVector(localUp, -obb.size.y * 0.5);
+}
+
 /** Return the centre of the OBB face whose outward normal points most toward world +Y. */
 export function obbTopSurfaceCenter(obb: OBB): THREE.Vector3 {
   const half = obb.halfExtents;

@@ -3,12 +3,13 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import * as THREE from "three";
 
-import { captureViewSnapshot, projectSnapshotPoint, type ViewSnapshot } from "../src/viewer/ViewSnapshot.ts";
+import { captureViewSnapshot, generateSnapshotRay, projectSnapshotPoint, type ViewSnapshot } from "../src/viewer/ViewSnapshot.ts";
 
 const { liftMultiViewGaussians, sampleMaskInterior, decideCandidate, scoreCandidate } = await import("../src/segmentation/multiViewGaussianLifter.ts");
 const { SplatMesh } = (await import("./helpers/fakeSpark.ts")) as typeof import("./helpers/fakeSpark.ts");
 import type { CandidateViewVote, DecodedMask, LiftView, PeerViewObservation, ViewObservation } from "../src/segmentation/multiViewGaussianLifter.ts";
 import type { SnapshotVector3 } from "../src/viewer/ViewSnapshot.ts";
+import type { CastFn } from "../src/segmentation/geometry.ts";
 
 const W = 400;
 const H = 400;
@@ -690,7 +691,7 @@ describe("multi-view Gaussian lifter", () => {
     for (let x = -0.6; x <= 0.6001; x += 0.1) for (let y = 0.4; y <= 0.9001; y += 0.1) sofa.push([Math.round(x * 10) / 10, Math.round(y * 10) / 10, -0.3]);
     const splat = new SplatMesh(sofa.map((center) => ({ center })), 0.06);
     splat.updateMatrixWorld(true);
-    const poses: Array<[ViewObservation["view"], P]> = [["front", [0, 0.8, 3]], ["side", [3, 0.8, 0]], ["top", [0, 3.5, 0]]];
+    const poses: Array<[ViewObservation["view"], P]> = [["front", [0, 0.25, 3]], ["side", [3, 0.25, 0]], ["top", [0, 3.5, 0]]];
     const views: ViewObservation[] = poses.map(([view, position]) => {
       const snapshot = capture(position, splat);
       return { view, snapshot, visible: true, mask: projectedBoundsMask(snapshot, [-0.7, 0.24, -0.36], [0.7, 0.96, 0.36]) };
@@ -738,6 +739,210 @@ describe("multi-view Gaussian lifter", () => {
     const splat = buildSplat();
     splat.enableLod = true;
     await assert.rejects(run(splat, observations(splat)), /non-LOD/);
+  });
+});
+
+describe("tucked-in chair under a tabletop overhang (scored consensus)", () => {
+  const r2 = (n: number) => Math.round(n * 100) / 100;
+  const build = () => {
+    const top: P[] = [];
+    for (let x = -0.8; x <= 0.8001; x += 0.05) for (let z = -0.5; z <= 0.5001; z += 0.05) top.push([r2(x), 0.4, r2(z)]);
+    const pedestal: P[] = [];
+    for (let y = 0; y < 0.38; y += 0.05) for (const [x, z] of [[-0.05, 0], [0.05, 0], [0, -0.05], [0, 0.05]]) pedestal.push([x, r2(y), z]);
+    const seat: P[] = [];
+    for (let x = -0.2; x <= 0.2001; x += 0.05) for (let z = 0.35; z <= 0.7001; z += 0.05) seat.push([r2(x), 0.2, r2(z)]);
+    const back: P[] = [];
+    for (let x = -0.2; x <= 0.2001; x += 0.05) for (let y = 0.2; y <= 0.6001; y += 0.05) back.push([r2(x), r2(y), 0.72]);
+    const all = [...top, ...pedestal, ...seat, ...back];
+    const splat = new SplatMesh(all.map((center) => ({ center })), 0.04);
+    splat.updateMatrixWorld(true);
+    const range = (start: number, n: number) => Array.from({ length: n }, (_, i) => start + i);
+    return {
+      splat, seat, top, pedestal,
+      topIdx: range(0, top.length),
+      pedestalIdx: range(top.length, pedestal.length),
+      seatIdx: range(top.length + pedestal.length, seat.length),
+      backIdx: range(top.length + pedestal.length + seat.length, back.length),
+    };
+  };
+
+  test("a 2-view chair occluded in Top keeps its under-hang seat out of the 3-view table lift", async () => {
+    const scene = build();
+    const poses: Array<[LiftView, P]> = [["front", [0, 0.25, 3]], ["side", [3, 0.25, 0]], ["top", [0, 3, 0]]];
+    const snaps = poses.map(([view, pos]) => [view, capture(pos, scene.splat)] as const);
+    const views: ViewObservation[] = snaps.map(([view, snapshot]) => ({
+      view, snapshot, visible: true, mask: projectedBoundsMask(snapshot, [-0.8, 0, -0.5], [0.8, 0.4, 0.5]),
+    }));
+    const peerObjects: PeerViewObservation[] = snaps.filter(([view]) => view !== "top").map(([view, snapshot]) => ({
+      objectId: "chair", view, snapshot, visible: true,
+      mask: projectedBoundsMask(snapshot, [-0.22, 0.15, 0.5], [0.22, 0.6, 0.74]),
+    }));
+    const result = await liftMultiViewGaussians({
+      splat: scene.splat as never,
+      worldGeneration: GEN,
+      views,
+      peerObjects,
+      options: { consensus: "scored", raysPerView: 120, depthToleranceSceneUnits: 0.1, useAdaptiveDepthTolerance: false },
+    });
+    const selected = new Set(result.indices);
+    const topKept = scene.topIdx.filter((i) => selected.has(i)).length;
+    assert.ok(topKept >= scene.topIdx.length * 0.9, `tabletop kept ${topKept}/${scene.topIdx.length}`);
+    assert.ok(scene.pedestalIdx.filter((i) => selected.has(i)).length >= scene.pedestalIdx.length * 0.8, "pedestal preserved");
+    const leaked = scene.seatIdx.filter((i) => selected.has(i));
+    assert.deepEqual(leaked, [], `chair seat splats leaked into the table lift: ${leaked.length}`);
+    for (const i of scene.backIdx) assert.ok(!selected.has(i), `backrest ${i} leaked`);
+  });
+});
+
+describe("cross-view viewport and ray-hit evidence", () => {
+  function outOfFrameScene() {
+    const center = { x: 0, y: 0, z: 0.55 };
+    const splat = new SplatMesh([{ center: [center.x, center.y, center.z] }], 0.01);
+    const front = capture([0, 0, 3], splat);
+    const side = capture([1, 0, 0], splat);
+    const sideProjection = projectSnapshotPoint(side, center, GEN);
+    assert.equal(sideProjection.behindCamera, false);
+    assert.ok(sideProjection.normalized!.u < 0 || sideProjection.normalized!.u > 1);
+    const frontView: ViewObservation = { view: "front", snapshot: front, visible: true, mask: cubeMask(front, 0.15) };
+    const sideView: ViewObservation = { view: "side", snapshot: side, visible: true, mask: cubeMask(side, 0.15) };
+    const cast: CastFn = (origin, direction) => {
+      const distance = origin.z > 0 ? (center.z - origin.z) / direction.z : -origin.x / direction.x;
+      return [{ distance, point: {
+        x: origin.x + distance * direction.x,
+        y: origin.y + distance * direction.y,
+        z: origin.z + distance * direction.z,
+      } }];
+    };
+    const lift = (views: ViewObservation[], consensus: "unanimous" | "scored") => liftMultiViewGaussians({
+      splat: splat as never, worldGeneration: GEN, views, cast,
+      options: { consensus, raysPerView: 2, bboxPaddingRatio: 0.5 },
+    });
+    return { frontView, sideView, lift };
+  }
+
+  test("an unclipped out-of-frame view supplies background evidence in both consensus modes", async () => {
+    const { frontView, sideView, lift } = outOfFrameScene();
+    for (const consensus of ["unanimous", "scored"] as const) {
+      const frontOnly = await lift([frontView], consensus);
+      assert.deepEqual([...frontOnly.indices], [0]);
+      const result = await lift([frontView, sideView], consensus);
+      assert.deepEqual(result.diagnostics.viewsUsed, ["front", "side"]);
+      assert.equal(result.diagnostics.candidateCount, 1);
+      assert.equal(result.diagnostics.rejectedBackgroundCount, 1);
+      assert.equal(result.diagnostics.rejectedInsufficientVotesCount, 0);
+      assert.deepEqual([...result.indices], []);
+    }
+  });
+
+  test("edge-touching supplied masks and raw boxes abstain on out-of-frame candidates", async () => {
+    const { frontView, sideView, lift } = outOfFrameScene();
+    const edgeMask = { ...sideView.mask!, data: sideView.mask!.data.slice() };
+    edgeMask.data[(H - 1) * W + W / 2] = 1;
+    const box = { ...sideView, mask: null, bboxNormalized: [0.0005, 0.32, 0.68, 0.68] } as const;
+    for (const side of [{ ...sideView, mask: edgeMask }, box, { ...box, mask: sideView.mask }]) {
+      for (const consensus of ["unanimous", "scored"] as const) {
+        const result = await lift([frontView, side], consensus);
+        assert.deepEqual(result.diagnostics.viewsUsed, ["front", "side"]);
+        assert.deepEqual(result.diagnostics.bboxFallbackViews, side.mask === null ? ["side"] : []);
+        assert.deepEqual([...result.indices], [0]);
+        assert.equal(result.diagnostics.rejectedBackgroundCount, 0);
+      }
+    }
+  });
+
+  const asPoint = ([x, y, z]: P): SnapshotVector3 => ({ x, y, z });
+  const rayKey = (origin: SnapshotVector3, direction: SnapshotVector3) =>
+    [origin.x, origin.y, origin.z, direction.x, direction.y, direction.z].join(",");
+
+  function rayHitScene(frontHits: P[], sideHits: P[], foreground: P[]) {
+    const splat = new SplatMesh(foreground.map((center) => ({ center })), 0.001);
+    const front = capture([0, 0, 3], splat);
+    const side = capture([3, 0, 0], splat);
+    const hitsByRay = new Map<string, ReturnType<CastFn>>();
+    const pixel = (snapshot: ViewSnapshot, point: P) => {
+      const { u, v } = projectSnapshotPoint(snapshot, asPoint(point), GEN).normalized!;
+      assert.ok(u > 0 && u < 1 && v > 0 && v < 1);
+      return { x: Math.floor(u * W), y: Math.floor(v * H) };
+    };
+    for (const [snapshot, hits] of [[front, frontHits], [side, sideHits]] as const) {
+      for (const center of hits) {
+        const { x, y } = pixel(snapshot, center);
+        const { origin, direction } = generateSnapshotRay(snapshot, (x + 0.5) / W, (y + 0.5) / H, GEN);
+        const point = asPoint(center);
+        hitsByRay.set(rayKey(origin, direction), [{
+          point, distance: Math.hypot(point.x - origin.x, point.y - origin.y, point.z - origin.z),
+        }]);
+      }
+    }
+    const mask = (snapshot: ViewSnapshot, centers: P[], clipped = false): DecodedMask => {
+      const data = new Uint8Array(W * H);
+      for (const center of centers) {
+        const { x, y } = pixel(snapshot, center);
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) data[(y + dy) * W + x + dx] = 1;
+        }
+      }
+      if (clipped) data[0] = 1;
+      return { width: W, height: H, data };
+    };
+    const frontView: ViewObservation = { view: "front", snapshot: front, visible: true, mask: mask(front, [...foreground, ...frontHits]) };
+    const sideView = (clipped = false): ViewObservation =>
+      ({ view: "side", snapshot: side, visible: true, mask: mask(side, foreground, clipped) });
+    const lift = (views: ViewObservation[], depthToleranceSceneUnits = 0.25, peerObjects: PeerViewObservation[] = []) =>
+      liftMultiViewGaussians({
+        splat: splat as never, worldGeneration: GEN, views, peerObjects,
+        cast: (origin, direction) => hitsByRay.get(rayKey(origin, direction)) ?? [],
+        options: { raysPerView: 80, useAdaptiveDepthTolerance: false, depthToleranceSceneUnits },
+      });
+    return { frontView, sideView, lift, frontMask: (centers: P[]) => mask(front, centers) };
+  }
+
+  const target: P[] = [[-0.22, -0.22, 0.16], [0.22, 0.22, 0.16], [-0.22, 0.22, -0.16], [0.22, -0.22, -0.16]];
+  const corner: P = [0.25, 0.25, -0.44];
+
+  test("unoccluded background in a second view prunes a corner hit and tightens the search volume", async () => {
+    const { frontView, sideView, lift } = rayHitScene([...target.slice(0, 2), corner], target.slice(2), target);
+    const baseline = await lift([frontView, sideView(true)]);
+    assert.ok(baseline.surfacePoints.some((point) => point.z === corner[2]));
+    const result = await lift([frontView, sideView()]);
+    assert.deepEqual(result.diagnostics.sparseHitsPerView, { front: 3, side: 2 });
+    assert.equal(result.surfacePoints.length, 4);
+    assert.ok(result.surfacePoints.every((point) => point.z !== corner[2]));
+    assert.ok(result.diagnostics.searchVolume!.min.z > baseline.diagnostics.searchVolume!.min.z);
+    assert.deepEqual([...result.indices], [0, 1, 2, 3]);
+  });
+
+  test("pruning below four hits falls back to the peer-filtered set and leaves single-view bounds intact", async () => {
+    const foreground = target.slice(0, 3);
+    const peerHit: P = [-0.01, -0.21, 0.31];
+    const { frontView, sideView, lift, frontMask } = rayHitScene(
+      [...foreground.slice(0, 2), corner, peerHit], foreground.slice(2), foreground,
+    );
+    const peers = [{ ...frontView, objectId: "peer", mask: frontMask([peerHit]) }];
+    const result = await lift([frontView, sideView()], 0.25, peers);
+    const baseline = await lift([frontView, sideView(true)], 0.25, peers);
+    assert.equal(result.diagnostics.peerSurfaceHitsRemoved, 1);
+    assert.equal(result.surfacePoints.length, 4);
+    assert.ok(result.surfacePoints.some((point) => point.z === corner[2]));
+    assert.ok(result.surfacePoints.every((point) => point.z !== peerHit[2]));
+    assert.deepEqual(result.surfacePoints, baseline.surfacePoints);
+    assert.deepEqual(result.diagnostics.searchVolume, baseline.diagnostics.searchVolume);
+    const single = await lift([frontView], 0.25, peers);
+    assert.equal(single.diagnostics.peerSurfaceHitsRemoved, 1);
+    assert.equal(single.surfacePoints.length, 3);
+    assert.ok(single.surfacePoints.some((point) => point.z === corner[2]));
+    assert.ok(single.diagnostics.searchVolume!.min.z < corner[2]);
+  });
+
+  test("a nearer local surface makes a background projection abstain during ray-hit pruning", async () => {
+    const occluded: P = [-0.43, -0.24, -0.22];
+    const { frontView, sideView, lift } = rayHitScene([...target.slice(0, 2), occluded], target.slice(2), target);
+    const visible = await lift([frontView, sideView()], 1);
+    assert.equal(visible.surfacePoints.length, 4);
+    assert.ok(visible.surfacePoints.every((point) => point.x !== occluded[0]));
+    const hidden = await lift([frontView, sideView()], 0.25);
+    assert.equal(hidden.surfacePoints.length, 5);
+    assert.ok(hidden.surfacePoints.some((point) => point.x === occluded[0]));
   });
 });
 

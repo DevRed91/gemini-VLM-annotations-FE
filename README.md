@@ -204,6 +204,12 @@ When highlighting is enabled, a fitted world-space OBB is passed directly to `li
 
 This remains centre/OBB membership, not semantic segmentation; background Gaussians inside a fitted box may be included.
 
+### Multi-view lifting
+
+The annotation viewer uses `consensus: "scored"` to weigh target, background, and peer votes by opacity and depth agreement. The lifter defaults to `"unanimous"`, where a background vote vetoes a candidate and peer ownership requires a strict majority. A candidate in front of a camera but outside its viewport votes background only when the target is unclipped. A raw box within 0.001 of a frame edge or a supplied mask with foreground on its outermost pixels sets `viewportClipped` and makes that view abstain on out-of-frame projections.
+
+Stage A checks peer-filtered ray hits against other target views when at least two unclipped views still have hits. Out-of-frame or unoccluded background evidence can remove a hit before fitting the padded search volume. Clipped views, behind-camera projections, and occlusion abstain. If fewer than four hits survive the check, Stage A uses the original peer-filtered hits.
+
 ### Object-search track — Phase 3 viewer selection
 
 The Spatial Search panel can now drive annotation emphasis in the real viewer. Each result exposes **Select in scene**, result groups expose **Select all in scene** and **Clear selection**, and the viewer exposes `setChatSelection()`, `clearChatSelection()`, and `getChatSelection()` using canonical `annotation-N` IDs. Emphasis reuses annotation pins, labels, cards, and OBB wireframes; it does not refit geometry, traverse Gaussians, or enable Gaussian highlighting. New searches and world reloads explicitly clear the previous selection. Details: `docs/chat-object-search-phase-3-viewer-selection.md`, results: `docs/chat-object-search-phase-3-viewer-selection-results.json`.

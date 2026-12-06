@@ -422,12 +422,14 @@ interface ViewState {
   readonly view: LiftView;
   readonly snapshot: ViewSnapshot;
   readonly mask: DecodedMask;
+  readonly viewportClipped: boolean;
   samples: DepthSample[];
   rawHits: number;
   /** Mean UV spacing of this view's successful Stage A hits: sqrt(mask area / hits). Set after sampling. */
   spacing: number;
   /** Max UV distance for nearest-sample surface lookups (see `uvLookupSpacingFactor`). Set after sampling. */
   lookupRadius: number;
+  depthTolerance: number;
   /** Foreground area as a fraction of the image. */
   readonly areaFraction: number;
   /** Stage A hits that ended up claimed by a peer (after the consumption cap). */
@@ -456,6 +458,8 @@ export type CandidateVoteStatus = "positive" | "background" | "peer" | "abstain"
 
 /** One view's judgement of one Gaussian candidate. */
 export interface CandidateViewVote {
+  /** View that cast this vote (used to compare against a peer over its shared views). */
+  readonly view?: LiftView;
   readonly status: CandidateVoteStatus;
   /** Target-mask coverage under the Gaussian's footprint in this view (0 when not evaluated). */
   readonly maskCoverage: number;
@@ -526,16 +530,27 @@ const DEFAULT_SCORED_BACKGROUND_PRIOR = 0.05;
  */
 export function scoreCandidate(
   votes: CandidateVotes,
-  options: { readonly scoredBackgroundPrior?: number } = {},
+  options: {
+    readonly scoredBackgroundPrior?: number;
+    /**
+     * Views each peer was detected in. When given, a peer is compared against the target over those
+     * shared views only (target evidence from views the peer never observed, e.g. a Top view that a
+     * tabletop occludes, cannot outvote it). `scoreTarget > scoreBackground` stays on the full sum.
+     */
+    readonly peerViews?: ReadonlyMap<string, ReadonlySet<LiftView>>;
+  } = {},
 ): CandidateScore {
   let scoreTarget = 0;
   let scoreBackground = options.scoredBackgroundPrior ?? DEFAULT_SCORED_BACKGROUND_PRIOR;
   const peerSums = new Map<string, number>();
+  const targetByView: Array<{ view: LiftView | undefined; value: number }> = [];
   for (const view of votes.views) {
     if (view.status === "abstain") continue;
     const weight = votes.opacity * Math.exp(-Math.max(0, view.depthResidual) / Math.max(view.depthTolerance, 1e-4));
     if (view.status === "positive") {
-      scoreTarget += weight * view.maskCoverage;
+      const value = weight * view.maskCoverage;
+      scoreTarget += value;
+      targetByView.push({ view: view.view, value });
     } else if (view.status === "background") {
       scoreBackground += weight * (1 - view.maskCoverage);
     } else {
@@ -546,12 +561,20 @@ export function scoreCandidate(
     }
   }
   let scorePeerMax = 0;
-  for (const sum of peerSums.values()) scorePeerMax = Math.max(scorePeerMax, sum);
+  let peerWins = false;
+  for (const [objectId, sum] of peerSums) {
+    scorePeerMax = Math.max(scorePeerMax, sum);
+    const shared = options.peerViews?.get(objectId);
+    const targetShared = shared
+      ? targetByView.reduce((acc, entry) => (entry.view !== undefined && shared.has(entry.view) ? acc + entry.value : acc), 0)
+      : scoreTarget;
+    if (sum > targetShared) peerWins = true;
+  }
   return {
     scoreTarget,
     scoreBackground,
     scorePeerMax,
-    accept: scoreTarget > scoreBackground && scoreTarget >= scorePeerMax,
+    accept: scoreTarget > scoreBackground && !peerWins,
   };
 }
 
@@ -654,6 +677,13 @@ const FLOOR_WIDE_EXTENT_FRACTION = 0.04;
 
 const OVERLAP_GRID = 64;
 
+/** Inward reach of a tucked-in peer's ownership envelope under the target's overhang, as a fraction of target extent. */
+const UNDERHANG_REACH_FRACTION = 0.1;
+/** Vertical half-thickness of the under-hang envelope, in slab tolerances; laterally it spans the inward reach (covers sparse Stage A peer-hit spacing). */
+const UNDERHANG_ENVELOPE_RADIUS_SLABS = 1.5;
+/** Footprint coverage a sub-tabletop boundary splat needs to count as target when below-slab peers exist. */
+const UNDERHANG_MIN_COVERAGE = 0.5;
+
 /** Foreground IoU of two masks compared on a common normalized grid (resolutions may differ). */
 function maskIoU(a: DecodedMask, b: DecodedMask): number {
   let intersection = 0;
@@ -677,25 +707,58 @@ function maskAreaFraction(mask: DecodedMask): number {
   return count / mask.data.length;
 }
 
-function makeViewState(
-  view: LiftView,
-  snapshot: ViewSnapshot,
-  mask: DecodedMask,
-  options: ResolvedOptions,
-): ViewState {
+function maskTouchesViewport(mask: DecodedMask): boolean {
+  const { width, height, data } = mask;
+  for (let x = 0; x < width; x++) {
+    if (data[x] > 0 || data[(height - 1) * width + x] > 0) return true;
+  }
+  for (let y = 1; y < height - 1; y++) {
+    if (data[y * width] > 0 || data[y * width + width - 1] > 0) return true;
+  }
+  return false;
+}
+
+function makeViewState(observation: ViewObservation, options: ResolvedOptions): ViewState | null {
+  const { view, snapshot, bboxNormalized } = observation;
+  let mask = observation.mask ?? null;
+  let viewportClipped = false;
+  if (mask) {
+    validateMask(mask);
+    viewportClipped = maskTouchesViewport(mask);
+    if (!hasForeground(mask)) mask = null;
+  }
+  if (bboxNormalized) {
+    const [yMin, xMin, yMax, xMax] = bboxNormalized;
+    viewportClipped ||= xMin <= 1e-3 || yMin <= 1e-3 || xMax >= 1 - 1e-3 || yMax >= 1 - 1e-3;
+    mask ??= maskFromBox(bboxNormalized, options.boxInsetRatio);
+  }
+  if (!mask) return null;
   const areaFraction = maskAreaFraction(mask);
   const spacing = Math.sqrt(areaFraction / options.raysPerView);
   return {
     view,
     snapshot,
     mask,
+    viewportClipped,
     samples: [],
     rawHits: 0,
     areaFraction,
     spacing,
     lookupRadius: spacing * options.uvLookupSpacingFactor,
+    depthTolerance: options.depthToleranceSceneUnits,
     peerOwnedRemoved: 0,
   };
+}
+
+function projectIntoView(state: ViewState, { x, y, z }: SnapshotVector3) {
+  const { camera } = state.snapshot;
+  const [viewX, viewY, viewZ] = apply(camera.inverseWorldMatrix, x, y, z);
+  if (!(viewZ < 0)) return null;
+  const clip = apply(camera.projectionMatrix, viewX, viewY, viewZ);
+  if (!(clip[3] > 0)) return null;
+  const u = 0.5 + (clip[0] / clip[3]) * 0.5;
+  const v = 0.5 - (clip[1] / clip[3]) * 0.5;
+  return { u, v, depth: -viewZ, clip, outside: u < 0 || u > 1 || v < 0 || v > 1 };
 }
 
 /** Real hit density, not probe density: rays that miss the splat leave gaps the lookup must not bridge. */
@@ -859,25 +922,19 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
       excluded.push({ view: observation.view, reason: error instanceof Error ? error.message : String(error) });
       continue;
     }
-    let mask: DecodedMask | null = null;
+    let state: ViewState | null;
     try {
-      if (observation.mask) {
-        validateMask(observation.mask);
-        if (hasForeground(observation.mask)) mask = observation.mask;
-      }
-      if (!mask && observation.bboxNormalized) {
-        mask = maskFromBox(observation.bboxNormalized, options.boxInsetRatio);
-        bboxFallbackViews.push(observation.view);
-      }
+      state = makeViewState(observation, options);
     } catch (error) {
       excluded.push({ view: observation.view, reason: error instanceof Error ? error.message : String(error) });
       continue;
     }
-    if (!mask) {
+    if (!state) {
       excluded.push({ view: observation.view, reason: "no foreground mask or bbox" });
       continue;
     }
-    states.push(makeViewState(observation.view, observation.snapshot, mask, options));
+    if (state.mask !== observation.mask) bboxFallbackViews.push(observation.view);
+    states.push(state);
   }
 
   const seenPeerViews = new Set<string>();
@@ -903,23 +960,19 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
       excludedPeerViews++;
       continue;
     }
-    let mask: DecodedMask | null = null;
+    let state: ViewState | null;
     try {
-      if (observation.mask) {
-        validateMask(observation.mask);
-        if (hasForeground(observation.mask)) mask = observation.mask;
-      }
-      if (!mask && observation.bboxNormalized) mask = maskFromBox(observation.bboxNormalized, options.boxInsetRatio);
+      state = makeViewState(observation, options);
     } catch {
       excludedPeerViews++;
       continue;
     }
-    if (!mask) {
+    if (!state) {
       excludedPeerViews++;
       continue;
     }
     peerStates.push({
-      ...makeViewState(observation.view, observation.snapshot, mask, options),
+      ...state,
       objectId: observation.objectId,
     });
   }
@@ -1007,32 +1060,65 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
     for (const entry of owned) peerOwned.add(entry.hit);
     state.peerOwnedRemoved = owned.length;
   }
-  const eligibleHitPoints: SnapshotVector3[] = [];
-  const eligibleHitOwner: Array<{ state: ViewState; sample: DepthSample }> = [];
-  for (const hit of hitOwner) {
-    if (peerOwned.has(hit)) continue;
-    eligibleHitPoints.push(hit.sample.point);
-    eligibleHitOwner.push(hit);
+  const depthToleranceFor = (state: ViewState, samples: DepthSample[]) => options.useAdaptiveDepthTolerance
+    ? adaptiveDepthTolerance(samples, options.depthToleranceSceneUnits, state.spacing)
+    : options.depthToleranceSceneUnits;
+  const peerFilteredHits = hitOwner.filter((hit) => !peerOwned.has(hit));
+  let eligibleHits = peerFilteredHits;
+  // Use the same pre-prune samples for every hit so an occlusion lookup cannot
+  // change as earlier hits are rejected.
+  const unclippedViews = new Map<ViewState, DepthSample[]>();
+  for (const { state, sample } of peerFilteredHits) {
+    if (state.viewportClipped) continue;
+    let samples = unclippedViews.get(state);
+    if (!samples) {
+      samples = [];
+      unclippedViews.set(state, samples);
+    }
+    samples.push(sample);
+  }
+  if (unclippedViews.size >= 2) {
+    for (const [state, samples] of unclippedViews) state.depthTolerance = depthToleranceFor(state, samples);
+    const prunedHits = peerFilteredHits.filter(({ state, sample }) => {
+      for (const [other, samples] of unclippedViews) {
+        if (other === state) continue;
+        const projection = projectIntoView(other, sample.point);
+        if (!projection) continue;
+        if (projection.outside) return false;
+        const { u, v, depth } = projection;
+        if (maskAt(other.mask, u, v)) continue;
+        const surface = sampleNearest(samples, u, v, other.lookupRadius);
+        if (surface && depth - surface.depth > other.depthTolerance) continue;
+        const behindPeer = peerStates.some((peer) => {
+          if (peer.view !== other.view || !maskAt(peer.mask, u, v)) return false;
+          const peerSurface = sampleFrontMost(peer.samples, u, v, peer.lookupRadius);
+          return peerSurface !== null && depth - peerSurface.depth > other.depthTolerance;
+        });
+        if (!behindPeer) return false;
+      }
+      return true;
+    });
+    if (prunedHits.length >= 4) eligibleHits = prunedHits;
   }
 
   const sparseHitsPerView: Partial<Record<LiftView, number>> = {};
   for (const state of states) sparseHitsPerView[state.view] = state.rawHits;
 
-  const keep = inlierMask(eligibleHitPoints);
+  const keep = inlierMask(eligibleHits.map(({ sample }) => sample.point));
   const inliers: THREE.Vector3[] = [];
   keep.forEach((ok, i) => {
     if (!ok) return;
-    inliers.push(new THREE.Vector3(eligibleHitPoints[i].x, eligibleHitPoints[i].y, eligibleHitPoints[i].z));
-    eligibleHitOwner[i].state.samples.push(eligibleHitOwner[i].sample);
+    const { state, sample } = eligibleHits[i];
+    inliers.push(new THREE.Vector3(sample.point.x, sample.point.y, sample.point.z));
+    state.samples.push(sample);
   });
-  const peerSurfaceHitsRemoved = hitOwner.length - eligibleHitPoints.length;
-  const outlierHitsRemoved = eligibleHitPoints.length - inliers.length;
+  const peerSurfaceHitsRemoved = hitOwner.length - peerFilteredHits.length;
+  const outlierHitsRemoved = eligibleHits.length - inliers.length;
   const voting = states.filter((s) => s.samples.length > 0);
   const depthToleranceByView: Partial<Record<LiftView, number>> = {};
   for (const state of voting) {
-    depthToleranceByView[state.view] = options.useAdaptiveDepthTolerance
-      ? adaptiveDepthTolerance(state.samples, options.depthToleranceSceneUnits, state.spacing)
-      : options.depthToleranceSceneUnits;
+    state.depthTolerance = depthToleranceFor(state, state.samples);
+    depthToleranceByView[state.view] = state.depthTolerance;
   }
   for (const state of states) {
     if (state.samples.length === 0) {
@@ -1191,7 +1277,8 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
   if (options.useAdaptiveDepthTolerance && scaleEligible.length > 0) {
     const primitiveFloor = PRIMITIVE_DEPTH_SLACK * median(scaleEligible.map((candidate) => candidate.maxScale));
     for (const state of voting) {
-      depthToleranceByView[state.view] = Math.max(depthToleranceByView[state.view]!, primitiveFloor);
+      state.depthTolerance = Math.max(state.depthTolerance, primitiveFloor);
+      depthToleranceByView[state.view] = state.depthTolerance;
     }
   }
   const nearestTargetSurfaceDistanceSq = (point: SnapshotVector3): number => {
@@ -1221,6 +1308,41 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
     }
     if (below > above) peersBelowSlab.add(objectId);
   }
+  // Below-slab peers whose 2D box overlaps the target's in at least one view may be tucked under the
+  // target's overhang; their ownership envelope reaches inward toward the target's horizontal centre.
+  const peerViews = new Map<string, Set<LiftView>>();
+  const underhangPeers = new Set<string>();
+  for (const peer of peerStates) {
+    if (peer.samples.length === 0) continue;
+    const detected = peerViews.get(peer.objectId) ?? new Set<LiftView>();
+    detected.add(peer.view);
+    peerViews.set(peer.objectId, detected);
+    if (!peersBelowSlab.has(peer.objectId)) continue;
+    if (voting.some((state) => state.view === peer.view && maskIoU(state.mask, peer.mask) > 0)) {
+      underhangPeers.add(peer.objectId);
+    }
+  }
+  const targetCentreX = inliers.reduce((sum, point) => sum + point.x, 0) / inliers.length;
+  const targetCentreZ = inliers.reduce((sum, point) => sum + point.z, 0) / inliers.length;
+  const hitXs = inliers.map((point) => point.x);
+  const hitZs = inliers.map((point) => point.z);
+  const footprint = { minX: Math.min(...hitXs), maxX: Math.max(...hitXs), minZ: Math.min(...hitZs), maxZ: Math.max(...hitZs) };
+  const underTargetFootprint = (point: SnapshotVector3) =>
+    point.x >= footprint.minX && point.x <= footprint.maxX && point.z >= footprint.minZ && point.z <= footprint.maxZ;
+  const underhangReach = UNDERHANG_REACH_FRACTION * maxExtent;
+  const underhangEnvelopes = new Map<string, { minX: number; maxX: number; minZ: number; maxZ: number; minY: number }>();
+  for (const objectId of underhangPeers) {
+    const points = peerCloud.get(objectId) ?? [];
+    if (points.length === 0) continue;
+    const xs = points.map((point) => point.x);
+    const zs = points.map((point) => point.z);
+    const margin = UNDERHANG_ENVELOPE_RADIUS_SLABS * slabTolerance; // sparse hits under-sample the footprint rim
+    const box = { minX: Math.min(...xs) - margin, maxX: Math.max(...xs) + margin, minZ: Math.min(...zs) - margin, maxZ: Math.max(...zs) + margin };
+    if (targetCentreX < box.minX) box.minX -= underhangReach; else if (targetCentreX > box.maxX) box.maxX += underhangReach;
+    if (targetCentreZ < box.minZ) box.minZ -= underhangReach; else if (targetCentreZ > box.maxZ) box.maxZ += underhangReach;
+    underhangEnvelopes.set(objectId, { ...box, minY: Math.min(...points.map((point) => point.y)) - UNDERHANG_ENVELOPE_RADIUS_SLABS * slabTolerance });
+  }
+  const underhangBelowY = upperSurfaceY - slabTolerance;
 
   // ---- Stage B: projective mask + occlusion + peer-ownership consensus
   const accepted: number[] = [];
@@ -1236,7 +1358,9 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
     const { x, y, z } = candidate.center;
     const views: CandidateViewVote[] = [];
     let occluded = false;
+    // Strictly |y - upperSurfaceY| <= slabTolerance: anything lower is never shielded from peers.
     const candidateOnUpperSlab = onUpperSlab(y);
+    const candidateUnderhang = y < underhangBelowY;
     // Candidate-to-surface distances are view-independent (target and each peer's
     // surface points pooled over all views): compute each once per candidate, lazily.
     let targetDistanceSq = -1;
@@ -1250,22 +1374,45 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
       let peerSq = peerDistanceSq.get(objectId);
       if (peerSq === undefined) {
         peerSq = Infinity;
-        for (const point of peerCloud.get(objectId) ?? []) peerSq = Math.min(peerSq, distanceSq3(candidate.center, point));
+        const reachInward = candidateUnderhang && underhangPeers.has(objectId);
+        for (const point of peerCloud.get(objectId) ?? []) {
+          peerSq = Math.min(peerSq, distanceSq3(candidate.center, point));
+          if (reachInward) {
+            const dx = targetCentreX - point.x;
+            const dz = targetCentreZ - point.z;
+            const len = Math.hypot(dx, dz);
+            if (len > 1e-9) {
+              const step = Math.min(underhangReach, len) / len;
+              peerSq = Math.min(peerSq, distanceSq3(candidate.center, { x: point.x + dx * step, y: point.y, z: point.z + dz * step }));
+            }
+          }
+        }
         peerDistanceSq.set(objectId, peerSq);
       }
       const margin = options.peerOwnershipMargin;
       return margin === 0 ? peerSq < targetDistanceSq : targetDistance > margin && peerSq < (targetDistance - margin) ** 2;
     };
+    // Under-hang envelope: a below-slab peer overlapping the target also owns splats inside its surface-hit
+    // footprint (XZ box, extended inward toward the target's horizontal centre by `underhangReach`), below the
+    // slab and not far beneath its lowest hit, regardless of its (possibly occluded) 2D mask. Sparse peer rays
+    // therefore cannot leave a seat lip tucked under the tabletop to the target.
+    const inUnderhangEnvelope = (objectId: string): boolean => {
+      if (!candidateUnderhang) return false;
+      const envelope = underhangEnvelopes.get(objectId);
+      return envelope !== undefined && x >= envelope.minX && x <= envelope.maxX && z >= envelope.minZ && z <= envelope.maxZ &&
+        y >= envelope.minY;
+    };
     for (const state of voting) {
-      const { camera } = state.snapshot;
-      const viewPoint = apply(camera.inverseWorldMatrix, x, y, z);
-      const clip = apply(camera.projectionMatrix, viewPoint[0], viewPoint[1], viewPoint[2]);
-      if (!(clip[3] > 0)) continue; // behind the camera: this view cannot judge it
-      const u = 0.5 + (clip[0] / clip[3]) * 0.5;
-      const v = 0.5 - (clip[1] / clip[3]) * 0.5;
-      if (u < 0 || u > 1 || v < 0 || v > 1) continue; // outside the frame: abstain
-      const depth = -viewPoint[2];
-      const tolerance = depthToleranceByView[state.view]!;
+      const projection = projectIntoView(state, candidate.center);
+      if (!projection) continue; // behind the camera: this view cannot judge it
+      const { u, v, depth, clip } = projection;
+      const tolerance = state.depthTolerance;
+      if (projection.outside) {
+        if (!state.viewportClipped) {
+          views.push({ view: state.view, status: "background", maskCoverage: 0, depthResidual: 0, depthTolerance: tolerance });
+        }
+        continue;
+      }
 
       // The candidate's own view-axis depth is compared with the local surface of
       // the target and of each peer at the candidate's pixel.
@@ -1273,16 +1420,25 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
       const targetResidual = nearest ? depth - nearest.depth : 0;
       if (nearest && targetResidual > tolerance) {
         occluded = true; // behind this view's visible target surface: abstain
-        views.push({ status: "abstain", maskCoverage: 0, depthResidual: targetResidual, depthTolerance: tolerance });
+        views.push({ view: state.view, status: "abstain", maskCoverage: 0, depthResidual: targetResidual, depthTolerance: tolerance });
         continue;
       }
       const sigma = projectedSigma(state, candidate.covarianceWorld, clip);
 
       let behindPeer = false;
+      let touchesUnderhangPeer = false;
       const owningPeers: { objectId: string; coverage: number }[] = [];
       let peerResidual = 0;
       for (const peer of peersByView.get(state.view) ?? []) {
         const peerCoverage = maskCoverage(peer.mask, u, v, sigma.u, sigma.v);
+        if (candidateUnderhang && underhangPeers.has(peer.objectId) && peerCoverage > 0) touchesUnderhangPeer = true;
+        if (inUnderhangEnvelope(peer.objectId)) {
+          if (!owningPeers.some((owner) => owner.objectId === peer.objectId)) {
+            if (owningPeers.length === 0) peerResidual = 0;
+            owningPeers.push({ objectId: peer.objectId, coverage: Math.max(peerCoverage, 1) });
+          }
+          continue;
+        }
         if (peerCoverage < 0.25) continue;
         const peerSurface = sampleFrontMost(peer.samples, u, v, peer.lookupRadius);
         if (!peerSurface) continue;
@@ -1301,12 +1457,13 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
       }
       if (behindPeer) {
         occluded = true; // occlusion by a peer is not evidence either way: abstain
-        views.push({ status: "abstain", maskCoverage: 0, depthResidual: targetResidual, depthTolerance: tolerance });
+        views.push({ view: state.view, status: "abstain", maskCoverage: 0, depthResidual: targetResidual, depthTolerance: tolerance });
         continue;
       }
       const targetCoverage = maskCoverage(state.mask, u, v, sigma.u, sigma.v);
       if (owningPeers.length > 0) {
         views.push({
+          view: state.view,
           status: "peer",
           maskCoverage: targetCoverage,
           depthResidual: peerResidual,
@@ -1320,6 +1477,7 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
         // No target probe within the UV cap: visibility cannot be verified, so a
         // foreground landing abstains; a background landing still counts against it.
         views.push({
+          view: state.view,
           status: targetCoverage >= 0.25 ? "abstain" : "background",
           maskCoverage: targetCoverage,
           depthResidual: 0,
@@ -1327,8 +1485,11 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
         });
         continue;
       }
+      // Sub-tabletop boundary splats need stronger footprint coverage when tucked-in peers exist.
+      const minCoverage = options.consensus === "scored" && touchesUnderhangPeer && underTargetFootprint(candidate.center) ? UNDERHANG_MIN_COVERAGE : 0.25;
       views.push({
-        status: targetCoverage >= 0.25 ? "positive" : "background",
+          view: state.view,
+        status: targetCoverage >= minCoverage ? "positive" : "background",
         maskCoverage: targetCoverage,
         depthResidual: targetResidual,
         depthTolerance: tolerance,
@@ -1339,7 +1500,7 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
     // the votes cast, so one noisy peer view cannot override the other views.
     const votes: CandidateVotes = { opacity: candidate.opacity, views };
     const decision = decideCandidate(votes, options);
-    const scored = scoreCandidate(votes, options);
+    const scored = scoreCandidate(votes, { ...options, peerViews });
     if (scored.accept) scoredAccepted++;
     // Shadow counters compare the two rules and are reported whichever one selects.
     if (scored.accept && (decision.outcome === "background" || decision.outcome === "insufficient")) shadowWouldRescue++;
@@ -1349,7 +1510,7 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
       if (scored.accept) {
         accepted.push(candidate.index);
         acceptedCenters.push(new THREE.Vector3(x, y, z));
-      } else if (scored.scorePeerMax > scored.scoreTarget) rejectedPeer++;
+      } else if (views.some((view) => view.status === "peer") && scored.scorePeerMax > 0) rejectedPeer++;
       else if (decision.penalties > 0) rejectedBackground++;
       else rejectedInsufficient++;
     } else if (decision.outcome === "peer") rejectedPeer++;

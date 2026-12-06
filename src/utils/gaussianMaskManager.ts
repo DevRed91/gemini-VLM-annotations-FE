@@ -50,6 +50,8 @@ interface ValidatedIds {
 export interface GaussianMaskOptions {
   /** Blend between the source splat color and its label color. Default 0.9. */
   strength?: number;
+  /** Whether newly allocated labels show their palette tint. Default true. */
+  tinted?: boolean;
 }
 
 function validateLabel(label: number): void {
@@ -91,12 +93,15 @@ function colorBytes(color: GaussianMaskColor): [number, number, number] {
 
 /**
  * One label-aware, per-storage-index highlight modifier for a non-LOD SplatMesh.
- * Label zero is unselected; labels 1..255 index a 256-entry RGB palette.
+ * Label zero is unselected; labels 1..255 index a 256-entry RGBA palette and
+ * one column in the per-label rigid-transform texture.
  * The most recently added/updated label owns overlapping texels.
  */
 export class GaussianMaskManager {
   readonly texture: THREE.DataTexture;
   readonly paletteTexture: THREE.DataTexture;
+  /** Four RGBA texels per label, storing the columns of a Matrix4. */
+  readonly transformTexture: THREE.DataTexture;
   readonly numSplats: number;
 
   private readonly splat: SplatMesh;
@@ -104,6 +109,8 @@ export class GaussianMaskManager {
   private readonly strength: ReturnType<typeof dyno.dynoFloat>;
   private readonly data: Uint8Array;
   private readonly paletteData: Uint8Array;
+  private readonly transformData: Float32Array;
+  private readonly defaultTinted: boolean;
   private readonly memberships = new Map<number, LabelMembership>();
   private disposed = false;
   private submissions = 0;
@@ -127,6 +134,7 @@ export class GaussianMaskManager {
     this.splat = splat;
     this.numSplats = splat.numSplats;
     const strength = options.strength ?? 0.9;
+    this.defaultTinted = options.tinted ?? true;
     if (!Number.isFinite(strength) || strength < 0 || strength > 1) {
       throw new RangeError("strength must be a finite number in [0, 1]");
     }
@@ -149,7 +157,10 @@ export class GaussianMaskManager {
 
     this.paletteData = new Uint8Array(PALETTE_SIZE * 4);
     for (let label = 1; label < PALETTE_SIZE; label++) {
-      this.paletteData.set([...colorBytes(defaultGaussianMaskColor(label)), 255], label * 4);
+      this.paletteData.set([
+        ...colorBytes(defaultGaussianMaskColor(label)),
+        this.defaultTinted ? 255 : 0,
+      ], label * 4);
     }
     this.paletteTexture = new THREE.DataTexture(
       this.paletteData,
@@ -163,8 +174,25 @@ export class GaussianMaskManager {
     this.paletteTexture.generateMipmaps = false;
     this.paletteTexture.needsUpdate = true;
 
+    this.transformData = new Float32Array(PALETTE_SIZE * 4 * 4);
+    this.resetTransformData();
+    this.transformTexture = new THREE.DataTexture(
+      this.transformData,
+      PALETTE_SIZE,
+      4,
+      THREE.RGBAFormat,
+      THREE.FloatType,
+    );
+    this.transformTexture.internalFormat = "RGBA32F";
+    this.transformTexture.minFilter = THREE.NearestFilter;
+    this.transformTexture.magFilter = THREE.NearestFilter;
+    this.transformTexture.generateMipmaps = false;
+    this.transformTexture.unpackAlignment = 1;
+    this.transformTexture.needsUpdate = true;
+
     const mask = dyno.dynoUsampler2D(this.texture);
     const palette = dyno.dynoSampler2D(this.paletteTexture);
+    const transforms = dyno.dynoSampler2D(this.transformTexture);
     const numSplats = dyno.dynoInt(this.numSplats);
     this.strength = dyno.dynoFloat(strength);
     const tint = new dyno.Dyno({
@@ -172,6 +200,7 @@ export class GaussianMaskManager {
         gsplat: dyno.Gsplat,
         mask: "usampler2D",
         palette: "sampler2D",
+        transforms: "sampler2D",
         numSplats: "int",
         strength: "float",
       },
@@ -183,10 +212,53 @@ export class GaussianMaskManager {
           uint gmLabel = texelFetch(
             ${inputs.mask}, ivec2(gmIndex & 4095, gmIndex >> 12), 0).r;
           if (gmLabel > 0u) {
-            vec3 gmColor = texelFetch(
-              ${inputs.palette}, ivec2(int(gmLabel), 0), 0).rgb;
+            vec4 gmColor = texelFetch(
+              ${inputs.palette}, ivec2(int(gmLabel), 0), 0);
             ${outputs.gsplat}.rgba.rgb = mix(
-              ${inputs.gsplat}.rgba.rgb, gmColor, ${inputs.strength});
+              ${inputs.gsplat}.rgba.rgb, gmColor.rgb, ${inputs.strength} * gmColor.a);
+
+            mat4 gmDeltaMatrix = mat4(
+              texelFetch(${inputs.transforms}, ivec2(int(gmLabel), 0), 0),
+              texelFetch(${inputs.transforms}, ivec2(int(gmLabel), 1), 0),
+              texelFetch(${inputs.transforms}, ivec2(int(gmLabel), 2), 0),
+              texelFetch(${inputs.transforms}, ivec2(int(gmLabel), 3), 0));
+            ${outputs.gsplat}.center =
+              (gmDeltaMatrix * vec4(${outputs.gsplat}.center, 1.0)).xyz;
+
+            mat3 gmRotation = mat3(gmDeltaMatrix);
+            float gmTrace = gmRotation[0][0] + gmRotation[1][1] + gmRotation[2][2];
+            vec4 gmDeltaQuat;
+            if (gmTrace > 0.0) {
+              float gmS = sqrt(gmTrace + 1.0) * 2.0;
+              gmDeltaQuat = vec4(
+                (gmRotation[1][2] - gmRotation[2][1]) / gmS,
+                (gmRotation[2][0] - gmRotation[0][2]) / gmS,
+                (gmRotation[0][1] - gmRotation[1][0]) / gmS,
+                0.25 * gmS);
+            } else if (gmRotation[0][0] > gmRotation[1][1] && gmRotation[0][0] > gmRotation[2][2]) {
+              float gmS = sqrt(1.0 + gmRotation[0][0] - gmRotation[1][1] - gmRotation[2][2]) * 2.0;
+              gmDeltaQuat = vec4(
+                0.25 * gmS,
+                (gmRotation[0][1] + gmRotation[1][0]) / gmS,
+                (gmRotation[0][2] + gmRotation[2][0]) / gmS,
+                (gmRotation[1][2] - gmRotation[2][1]) / gmS);
+            } else if (gmRotation[1][1] > gmRotation[2][2]) {
+              float gmS = sqrt(1.0 + gmRotation[1][1] - gmRotation[0][0] - gmRotation[2][2]) * 2.0;
+              gmDeltaQuat = vec4(
+                (gmRotation[0][1] + gmRotation[1][0]) / gmS,
+                0.25 * gmS,
+                (gmRotation[1][2] + gmRotation[2][1]) / gmS,
+                (gmRotation[2][0] - gmRotation[0][2]) / gmS);
+            } else {
+              float gmS = sqrt(1.0 + gmRotation[2][2] - gmRotation[0][0] - gmRotation[1][1]) * 2.0;
+              gmDeltaQuat = vec4(
+                (gmRotation[0][2] + gmRotation[2][0]) / gmS,
+                (gmRotation[1][2] + gmRotation[2][1]) / gmS,
+                0.25 * gmS,
+                (gmRotation[0][1] - gmRotation[1][0]) / gmS);
+            }
+            ${outputs.gsplat}.quaternion = quatQuat(
+              normalize(gmDeltaQuat), ${outputs.gsplat}.quaternion);
           }
         }
       `),
@@ -199,6 +271,7 @@ export class GaussianMaskManager {
           gsplat,
           mask,
           palette,
+          transforms,
           numSplats,
           strength: this.strength,
         }).gsplat,
@@ -256,6 +329,11 @@ export class GaussianMaskManager {
     ];
   }
 
+  isLabelTinted(label: number): boolean {
+    validateLabel(label);
+    return this.paletteData[label * 4 + 3] > 0;
+  }
+
   setLabelColor(label: number, color: GaussianMaskColor): void {
     this.assertActive();
     validateLabel(label);
@@ -267,6 +345,60 @@ export class GaussianMaskManager {
     this.paletteData.set(bytes, offset);
     this.paletteTexture.needsUpdate = true;
     this.paletteSubmissions++;
+    this.splat.updateVersion();
+  }
+
+  setLabelTinted(label: number, tinted: boolean): void {
+    this.assertActive();
+    validateLabel(label);
+    const alpha = tinted ? 255 : 0;
+    const offset = label * 4 + 3;
+    if (this.paletteData[offset] === alpha) return;
+    this.paletteData[offset] = alpha;
+    this.paletteTexture.needsUpdate = true;
+    this.paletteSubmissions++;
+    this.splat.updateVersion();
+  }
+
+  setLabelTransform(label: number, deltaMatrix: THREE.Matrix4): void {
+    this.assertActive();
+    validateLabel(label);
+    if (!deltaMatrix || !deltaMatrix.isMatrix4 || !deltaMatrix.elements.every(Number.isFinite)) {
+      throw new TypeError("deltaMatrix must be a finite THREE.Matrix4");
+    }
+    let changed = false;
+    for (let column = 0; column < 4; column++) {
+      const offset = (column * PALETTE_SIZE + label) * 4;
+      for (let component = 0; component < 4; component++) {
+        const value = deltaMatrix.elements[column * 4 + component];
+        if (this.transformData[offset + component] !== value) {
+          this.transformData[offset + component] = value;
+          changed = true;
+        }
+      }
+    }
+    if (!changed) return;
+    this.transformTexture.needsUpdate = true;
+    this.splat.updateVersion();
+  }
+
+  clearLabelTransform(label: number): void {
+    this.assertActive();
+    validateLabel(label);
+    const identity = new THREE.Matrix4().elements;
+    let changed = false;
+    for (let column = 0; column < 4; column++) {
+      const offset = (column * PALETTE_SIZE + label) * 4;
+      for (let component = 0; component < 4; component++) {
+        const value = identity[column * 4 + component];
+        if (this.transformData[offset + component] !== value) {
+          this.transformData[offset + component] = value;
+          changed = true;
+        }
+      }
+    }
+    if (!changed) return;
+    this.transformTexture.needsUpdate = true;
     this.splat.updateVersion();
   }
 
@@ -311,6 +443,7 @@ export class GaussianMaskManager {
   clearLabel(label: number): GaussianMaskUpdate {
     this.assertActive();
     validateLabel(label);
+    this.clearLabelTransform(label);
     const rewriteStart = performance.now();
     const previous = this.memberships.get(label);
     if (!previous) return this.finishUpdate(rewriteStart, 0, {});
@@ -355,15 +488,22 @@ export class GaussianMaskManager {
       for (const id of membership.indices) affected.add(id);
     }
     this.memberships.clear();
+    this.resetTransformData();
+    this.transformTexture.needsUpdate = true;
     const changedBytes = this.recomputeAffected(affected);
+    this.splat.updateVersion();
     return this.finishUpdate(rewriteStart, changedBytes, {});
+  }
+
+  clearAll(): GaussianMaskUpdate {
+    return this.clear();
   }
 
   snapshot(): GaussianMaskSnapshot {
     return {
       selectedCount: this.selectedCount,
       submissions: this.submissions,
-      textureBytes: this.data.byteLength + this.paletteData.byteLength,
+      textureBytes: this.data.byteLength + this.paletteData.byteLength + this.transformData.byteLength,
       labels: [...this.memberships.values()].length === 0
         ? []
         : [...this.memberships.entries()]
@@ -390,6 +530,19 @@ export class GaussianMaskManager {
     this.selectedCount = 0;
     this.texture.dispose();
     this.paletteTexture.dispose();
+    this.transformTexture.dispose();
+  }
+
+  private resetTransformData(): void {
+    const identity = new THREE.Matrix4().elements;
+    for (let label = 0; label < PALETTE_SIZE; label++) {
+      for (let column = 0; column < 4; column++) {
+        const offset = (column * PALETTE_SIZE + label) * 4;
+        for (let component = 0; component < 4; component++) {
+          this.transformData[offset + component] = identity[column * 4 + component];
+        }
+      }
+    }
   }
 
   private assertActive(): void {

@@ -157,6 +157,113 @@ p {
 .annotation-card h3 { margin: 0 0 10px 0; font-size: 16px; }
 .annotation-card p { font-size: 12px; line-height: 1.4; margin-bottom: 10px; }
 .close-btn { background: #eee; border: none; padding: 5px 10px; cursor: pointer; border-radius: 4px; }
+.annotation-actions { display: flex; gap: 6px; margin-bottom: 8px; }
+.annotation-action-btn { background: #e8eefc; border: none; padding: 5px 10px; cursor: pointer; border-radius: 4px; }
+
+/* Floating transform toolbar and upward object details popover. */
+.spatial-pill-anchor {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 1100;
+  pointer-events: none;
+  will-change: transform, opacity;
+  transition: opacity 0.14s ease;
+}
+.spatial-pill-anchor[data-hidden="true"] { opacity: 0; visibility: hidden; }
+.spatial-pill-stack {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding-bottom: 18px;
+  transform: translate(-50%, -100%);
+  pointer-events: none;
+}
+.spatial-pill-stem {
+  position: absolute;
+  bottom: 4px;
+  left: 50%;
+  width: 1.5px;
+  height: 14px;
+  transform: translateX(-50%);
+  background: linear-gradient(to top, rgba(59, 130, 246, 0.9), rgba(255, 255, 255, 0.35));
+  pointer-events: none;
+}
+.spatial-glass {
+  color: #f8fafc;
+  font-family: var(--font-main), sans-serif;
+  background: rgba(15, 23, 42, 0.88);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+.spatial-pill-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 5px;
+  border-radius: 12px;
+  pointer-events: auto;
+}
+.spatial-pill-divider { width: 1px; height: 18px; margin: 0 2px; background: rgba(255, 255, 255, 0.14); }
+.spatial-pill-btn {
+  position: relative;
+  display: grid;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  place-items: center;
+  color: #e2e8f0;
+  background: transparent;
+  border: 0;
+  border-radius: 9px;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease, opacity 0.14s ease;
+}
+.spatial-pill-btn svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.spatial-pill-btn:hover:not(:disabled) { color: #fff; background: rgba(255, 255, 255, 0.11); }
+.spatial-pill-btn[data-active="true"] { color: #fff; background: #3b82f6; box-shadow: 0 0 12px rgba(59, 130, 246, 0.45); }
+.spatial-pill-btn:disabled { opacity: 0.35; cursor: default; }
+.spatial-pill-btn::after {
+  position: absolute;
+  z-index: 2;
+  bottom: calc(100% + 8px);
+  left: 50%;
+  padding: 4px 7px;
+  color: #f8fafc;
+  font: 500 11px/1.2 var(--font-main), sans-serif;
+  white-space: nowrap;
+  content: attr(data-tooltip);
+  background: rgba(2, 6, 23, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 6px;
+  opacity: 0;
+  pointer-events: none;
+  transform: translate(-50%, 3px);
+  transition: opacity 0.12s ease, transform 0.12s ease;
+}
+.spatial-pill-btn:hover:not(:disabled)::after { opacity: 1; transform: translate(-50%, 0); }
+.spatial-pill-stack[data-info-open="true"] .spatial-pill-btn::after { display: none; }
+.spatial-info-popover {
+  display: none;
+  width: 264px;
+  margin-bottom: 8px;
+  padding: 12px 14px;
+  border-radius: 13px;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(6px) scale(0.97);
+  transform-origin: bottom center;
+  transition: opacity 0.16s ease, transform 0.16s ease;
+}
+.spatial-pill-stack[data-info-open="true"] .spatial-info-popover { display: block; opacity: 1; pointer-events: auto; transform: translateY(0) scale(1); }
+.spatial-info-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 5px; }
+.spatial-info-name { overflow: hidden; color: #f8fafc; font-size: 13.5px; font-weight: 600; letter-spacing: -0.01em; text-overflow: ellipsis; text-transform: capitalize; white-space: nowrap; }
+.spatial-info-dims { display: flex; align-items: baseline; gap: 7px; margin-bottom: 7px; color: #e2e8f0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.spatial-info-dims-unit { color: #94a3b8; font-family: var(--font-main), sans-serif; font-size: 10px; font-weight: 500; letter-spacing: 0.04em; }
+.spatial-info-desc { display: -webkit-box; margin: 0; overflow: hidden; color: #cbd5e1; font-size: 11.5px; line-height: 1.45; -webkit-box-orient: vertical; -webkit-line-clamp: 4; }
 
 .annotation-container--chat-selected {
     z-index: 1010;

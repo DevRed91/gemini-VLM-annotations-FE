@@ -1,4 +1,5 @@
 import type { SplatMesh } from "@sparkjsdev/spark";
+import type { Matrix4 } from "three";
 import { liftCluster } from "./clusterLifter";
 import type { ClusterLiftDiagnostics, ClusterLiftOptions } from "./clusterLifter";
 import { nonLodSplatRejectionReason } from "./gaussianIndexSupport";
@@ -36,6 +37,13 @@ export interface DirectIndexSelectionOptions {
    * splat). The caller draws the wireframe/tint; no mask label is written.
    */
   fallbackObb?: OBB;
+  /** Show the selected label's color tint. Defaults to the owner's setting. */
+  tinted?: boolean;
+}
+
+export interface GaussianObjectHighlighterOptions {
+  /** Whether newly allocated labels show a tint. Defaults to true. */
+  tinted?: boolean;
 }
 
 export interface DirectIndexSelectionResult {
@@ -93,8 +101,11 @@ export class GaussianObjectHighlighter {
   private worldGeneration = 0;
   private disposed = false;
 
-  static async create(splat: SplatMesh): Promise<GaussianObjectHighlighter> {
-    const mask = await GaussianMaskManager.create(splat);
+  static async create(
+    splat: SplatMesh,
+    options: GaussianObjectHighlighterOptions = {},
+  ): Promise<GaussianObjectHighlighter> {
+    const mask = await GaussianMaskManager.create(splat, options);
     return new GaussianObjectHighlighter(splat, mask);
   }
 
@@ -223,6 +234,8 @@ export class GaussianObjectHighlighter {
     return this.enqueue(() => {
       if (!this.isIndexRequestCurrent(label, requestGeneration, worldGeneration)) return null;
       const maskUpdate = this.mask.replaceLabel(label, cleanIndices);
+      if (options.tinted !== undefined) this.mask.setLabelTinted(label, options.tinted);
+      if (cleanIndices.length === 0) this.mask.clearLabelTransform(label);
       if (cleanIndices.length > 0) {
         this.indexSelections.set(label, {
           objectId,
@@ -250,6 +263,22 @@ export class GaussianObjectHighlighter {
   /** Mask label assigned to a string object ID by selectIndices, if any. */
   getLabelForObject(objectId: string): number | undefined {
     return this.labelByObjectId.get(objectId);
+  }
+
+  /** Apply a rigid delta to the exact-index selection owned by objectId. */
+  setTransform(objectId: string, deltaMatrix: Matrix4): boolean {
+    if (this.disposed) return false;
+    const label = this.labelByObjectId.get(objectId);
+    if (label === undefined || !this.indexSelections.has(label)) return false;
+    this.mask.setLabelTransform(label, deltaMatrix);
+    return true;
+  }
+
+  /** Restore the exact-index selection owned by objectId to its original pose. */
+  resetTransform(objectId: string): void {
+    if (this.disposed) return;
+    const label = this.labelByObjectId.get(objectId);
+    if (label !== undefined) this.mask.clearLabelTransform(label);
   }
 
   getIndexSelection(objectId: string): DirectIndexSelectionSnapshot | undefined {
@@ -290,7 +319,7 @@ export class GaussianObjectHighlighter {
       if (this.disposed || worldGeneration !== this.worldGeneration) return null;
       this.selections.clear();
       this.indexSelections.clear();
-      return this.mask.clear();
+      return this.mask.clearAll();
     });
   }
 

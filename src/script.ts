@@ -4,6 +4,7 @@ import * as THREE from "three";
 import { LineMaterial } from "three/addons/lines/LineMaterial.js";
 import { LineSegments2 } from "three/addons/lines/LineSegments2.js";
 import { LineSegmentsGeometry } from "three/addons/lines/LineSegmentsGeometry.js";
+import { TransformControls } from "three/addons/controls/TransformControls.js";
 import {
   SparkControls,
   SparkRenderer,
@@ -17,7 +18,13 @@ import {
   isMobileDevice,
 } from "./utils/mobileJoystick";
 import { HoverTint, OBB } from "./utils/hoverTint";
-import { fitOBB, obbTopSurfaceCenter, obbWorldToLocal } from "./utils/obbFit";
+import {
+  fitOBB,
+  obbFloorBaseCenter,
+  obbTopSurfaceCenter,
+  obbWorldToLocal,
+  transformObb,
+} from "./utils/obbFit";
 import { SpatialObjectRegistry } from "./utils/spatialObjectRegistry";
 import { searchObjects } from "./spatial/ObjectMatcher";
 import type { SearchOptions, SearchQuery } from "./spatial/types";
@@ -57,7 +64,7 @@ import { defaultGaussianMaskColor } from "./utils/gaussianMaskManager";
 import { isNonLodSplat } from "./utils/gaussianIndexSupport";
 import { dispatchGeminiInference, isDemoInferenceSuppressed } from "./utils/inferenceSuppression";
 import type { SelectedMultiViewObject } from "./demo/multiViewDetection.ts";
-// import { OrbitControls } from "three/examples/jsm/Addons.js";
+import { FloatingObjectPill, type TransformGizmoMode } from "./viewer/FloatingObjectPill.ts";
 
 const API_BASE_URL =
   (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/+$/, "") ||
@@ -121,6 +128,18 @@ interface ViewerAnnotation {
   fallbackTint?: HoverTint;
   selectionOwner?: GaussianObjectHighlighter;
   selectionId?: number;
+  transformObjectId?: string;
+  liftedIndices?: Uint32Array;
+  initialObb?: OBB;
+  currentObb?: OBB;
+  initialPivotMatrixInverse?: THREE.Matrix4;
+  transformControls?: TransformControls;
+  transformHelper?: THREE.Object3D;
+  transformPivot?: THREE.Group;
+  transformCleanup?: () => void;
+  pill?: FloatingObjectPill;
+  transformMode?: TransformGizmoMode;
+  transformDirty?: boolean;
   sourceObjectId?: string;
   helperBaseColor?: THREE.Color;
   worldGeneration: number;
@@ -150,6 +169,8 @@ export class SplatViewer {
   );
   private annotationLoadingEl: HTMLElement | null = null;
   private objectHighlighter: GaussianObjectHighlighter | null = null;
+  private activeTransformAnnotation: ViewerAnnotation | null = null;
+  private selectedTransformAnnotation: ViewerAnnotation | null = null;
   private worldGeneration = 0;
   private annotationSequence = 0;
   /**
@@ -266,15 +287,24 @@ export class SplatViewer {
     window.addEventListener("resize", () => this.onWindowResize());
     window.addEventListener("keydown", (event) => {
       if (event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
+      const target = event.target;
+      const typing = target instanceof HTMLElement &&
+        Boolean(target.closest("input, textarea, [contenteditable='true']"));
+      if (event.shiftKey && event.key.toLowerCase() === "t") {
+        const annotation = this.selectedTransformAnnotation;
+        if (typing || !annotation) return;
+        if (annotation.pill) annotation.pill.setMode("translate");
+        else if (!annotation.transformCleanup) this.attachAnnotationTransform(annotation);
+        event.preventDefault();
+        return;
+      }
+      if (event.shiftKey) return;
 
       if (event.key === "Enter") {
         console.log("Cube position:", this.cube.position.toArray());
         console.log("Cube scale:", this.cube.scale.toArray());
       }
-      // TransformControls mode shortcuts disabled with the gizmo.
-      // if (event.key.toLowerCase() === "s") this.transformControls.setMode("scale");
-      // if (event.key.toLowerCase() === "t") this.transformControls.setMode("translate");
-      // if (event.key.toLowerCase() === "r") this.transformControls.setMode("rotate");
+      // Annotation TransformControls installs its T/R mode shortcuts only while active.
     });
   }
 
@@ -301,7 +331,7 @@ export class SplatViewer {
         this.animateT.value = 0;
       }
 
-      this.updateMobileControls(deltaTime, MOVE_SPEED);
+      if (!this.activeTransformAnnotation) this.updateMobileControls(deltaTime, MOVE_SPEED);
       this.updateAnnotationLabels();
       this.renderer.render(this.scene, this.camera);
     });
@@ -391,6 +421,7 @@ export class SplatViewer {
     );
   }
   private updateAnnotationLabels() {
+    const viewport = this.renderer.domElement.getBoundingClientRect();
     this.annotations.forEach((ann) => {
       // Check if element exists
       if (!ann.element) return;
@@ -409,6 +440,7 @@ export class SplatViewer {
         ann.element.style.left = `${x}px`;
         ann.element.style.top = `${y}px`;
       }
+      ann.pill?.updatePosition(ann.position, this.camera, viewport);
     });
   }
 
@@ -500,6 +532,8 @@ export class SplatViewer {
     annotation: ViewerAnnotation,
     options: { removeMetadata?: boolean } = {},
   ): void {
+    this.stopAnnotationTransform(annotation);
+    if (this.selectedTransformAnnotation === annotation) this.selectedTransformAnnotation = null;
     const removeMetadata = options.removeMetadata ?? true;
     this.removeChatSelectionId(annotation.apartmentId);
     // Unregister happens here so single deletes, clear-all, and world switches
@@ -514,6 +548,7 @@ export class SplatViewer {
     }
     this.chatController?.inventoryChanged();
     annotation.element.remove();
+    annotation.pill?.dispose();
     this.apartments = this.apartments.filter((item) => item.id !== annotation.apartmentId);
     // Dev diagnostics: drop this annotation's 3D diagnostic objects (records stay).
     this.annotationDiagnostics?.detachAnnotation(annotation.apartmentId);
@@ -747,6 +782,7 @@ export class SplatViewer {
       worldGeneration: generation,
       views: buildLifterViewsFromSelection(selected),
       peerObjects: buildPeerLifterViewsFromSelection(selected),
+      options: { consensus: "scored" },
     });
     if (!current()) return null;
 
@@ -760,11 +796,9 @@ export class SplatViewer {
       await highlighter.clear(previousLabel);
       if (!current()) return null;
     }
-    let multiViewHighlight: { owner: GaussianObjectHighlighter; labelId: number } | null = null;
-    // Re-enable the multi-view R8UI shader highlight here when desired.
-    // multiViewHighlight = usableObb && lift.indices.length > 0
-    //   ? await this.highlightMultiViewSelection(splat, selectionKey, lift.indices, current)
-    //   : null;
+    const multiViewHighlight = usableObb && lift.indices.length > 0
+      ? await this.highlightMultiViewSelection(splat, selectionKey, lift.indices, current)
+      : null;
 
     let anchor: THREE.Vector3;
     let worldObb: OBB | undefined;
@@ -792,6 +826,11 @@ export class SplatViewer {
       }, worldObb, localObb } : {}),
       selectionOwner: multiViewHighlight?.owner,
       selectionId: multiViewHighlight?.labelId,
+      ...(multiViewHighlight ? {
+        liftedIndices: lift.indices,
+        transformObjectId: selectionKey,
+        initialObb: worldObb,
+      } : {}),
       sourceObjectId: selected.objectId,
       suppressHighlight: true,
     });
@@ -816,7 +855,9 @@ export class SplatViewer {
     let owner = this.objectHighlighter;
     if (!owner) {
       if (!isNonLodSplat(splat)) return null;
-      owner = await GaussianObjectHighlighter.create(splat);
+      owner = await GaussianObjectHighlighter.create(splat, {
+        tinted: ENABLE_GAUSSIAN_HIGHLIGHTING,
+      });
       if (!current()) {
         owner.dispose();
         return null;
@@ -825,7 +866,10 @@ export class SplatViewer {
     }
 
     const previousSelection = owner.getIndexSelection(selectionKey)?.selectedIds;
-    const maskUpdate = await owner.selectIndices(selectionKey, indices);
+    owner.resetTransform(selectionKey);
+    const maskUpdate = await owner.selectIndices(selectionKey, indices, {
+      tinted: ENABLE_GAUSSIAN_HIGHLIGHTING,
+    });
     if (!maskUpdate) return null;
     if (!current()) {
       const active = owner.getIndexSelection(selectionKey)?.selectedIds;
@@ -868,6 +912,9 @@ export class SplatViewer {
       localObb?: OBB;
       selectionOwner?: GaussianObjectHighlighter;
       selectionId?: number;
+      transformObjectId?: string;
+      liftedIndices?: Uint32Array;
+      initialObb?: OBB;
       sourceObjectId?: string;
       suppressHighlight?: boolean;
       persistMetadata?: boolean;
@@ -889,7 +936,7 @@ export class SplatViewer {
     title.textContent = label;
     card.appendChild(title);
     if (options.dimensions) {
-      const dimensions = document.createElement("p");
+      const dimensions = document.createElement("h2");
       dimensions.textContent = [
         options.dimensions.width,
         options.dimensions.height,
@@ -902,18 +949,21 @@ export class SplatViewer {
       description.textContent = options.description;
       card.appendChild(description);
     }
+    const canMove = Boolean(
+      options.selectionOwner && options.transformObjectId && options.initialObb &&
+      options.liftedIndices && options.liftedIndices.length > 0,
+    );
+    const transformDimensions = options.dimensions ?? (options.initialObb ? {
+      width: options.initialObb.size.x,
+      height: options.initialObb.size.y,
+      depth: options.initialObb.size.z,
+    } : undefined);
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
     closeBtn.className = "close-btn";
     closeBtn.textContent = "Close";
     card.appendChild(closeBtn);
 
-    const toggleCard = (event: MouseEvent) => {
-      event.stopPropagation();
-      card.style.display = card.style.display === "none" ? "block" : "none";
-    };
-    pin.onclick = toggleCard;
-    labelButton.onclick = toggleCard;
     container.append(pin, labelButton, card);
 
     const requestedAnnotationId = options.annotationId?.trim();
@@ -934,13 +984,69 @@ export class SplatViewer {
       apartmentId: requestedAnnotationId ?? `annotation-${this.annotationSequence}`,
       selectionOwner: options.selectionOwner,
       selectionId: options.selectionId,
+      transformObjectId: options.transformObjectId,
+      ...(canMove ? {
+        liftedIndices: options.liftedIndices!.slice(),
+        initialObb: new OBB(options.initialObb!),
+        currentObb: new OBB(options.initialObb!),
+      } : {}),
       sourceObjectId: options.sourceObjectId,
       worldGeneration: this.worldGeneration,
     };
+    if (canMove) {
+      annotation.pill = new FloatingObjectPill(document.body, {
+        onModeChange: (mode) => this.setAnnotationTransformMode(annotation, mode),
+        onReset: () => this.resetAnnotationTransform(annotation),
+        onClose: () => {
+          annotation.pill?.hide();
+          if (this.selectedTransformAnnotation === annotation) this.selectedTransformAnnotation = null;
+          this.stopAnnotationTransform(annotation);
+        },
+      });
+    }
+    const toggleCard = (event: MouseEvent) => {
+      event.stopPropagation();
+      if (canMove) {
+        const pill = annotation.pill;
+        if (!pill) return;
+        if (this.selectedTransformAnnotation === annotation) {
+          pill.hide();
+          this.selectedTransformAnnotation = null;
+          this.stopAnnotationTransform(annotation);
+          return;
+        }
+        if (this.activeTransformAnnotation && this.activeTransformAnnotation !== annotation) {
+          this.stopAnnotationTransform(this.activeTransformAnnotation);
+          this.activeTransformAnnotation.pill?.hide();
+        }
+        this.selectedTransformAnnotation = annotation;
+        pill.show({
+          label,
+          dimensionsMeters: [transformDimensions!.width, transformDimensions!.height, transformDimensions!.depth],
+          description: options.description,
+        }, { mode: "translate", dirty: annotation.transformDirty });
+        this.setAnnotationTransformMode(annotation, "translate");
+        return;
+      }
+      const willOpen = card.style.display === "none";
+      card.style.display = willOpen ? "block" : "none";
+      if (willOpen) {
+        if (this.activeTransformAnnotation && this.activeTransformAnnotation !== annotation) {
+          this.stopAnnotationTransform(this.activeTransformAnnotation);
+        }
+      } else {
+        if (this.selectedTransformAnnotation === annotation) this.selectedTransformAnnotation = null;
+        this.stopAnnotationTransform(annotation);
+      }
+    };
+    pin.onclick = toggleCard;
+    labelButton.onclick = toggleCard;
     // Close only hides the card; the annotation and its data stay in the scene.
     closeBtn.addEventListener("click", (event) => {
       event.stopPropagation();
       card.style.display = "none";
+      if (this.selectedTransformAnnotation === annotation) this.selectedTransformAnnotation = null;
+      this.stopAnnotationTransform(annotation);
     });
 
     if (options.worldObb && options.localObb) {
@@ -998,6 +1104,153 @@ export class SplatViewer {
     }
     this.chatController?.inventoryChanged();
     return annotation;
+  }
+
+  private attachAnnotationTransform(annotation: ViewerAnnotation): void {
+    const splat = this.currentSplat;
+    const initialObb = annotation.initialObb;
+    const currentObb = annotation.currentObb;
+    const owner = annotation.selectionOwner;
+    const objectId = annotation.transformObjectId;
+    if (!splat || !initialObb || !currentObb || !owner || !objectId || !annotation.liftedIndices?.length) return;
+    if (this.activeTransformAnnotation) this.stopAnnotationTransform(this.activeTransformAnnotation);
+
+    if (!annotation.initialPivotMatrixInverse) {
+      const baseCenter = obbFloorBaseCenter(initialObb);
+      annotation.initialPivotMatrixInverse = new THREE.Matrix4()
+        .compose(baseCenter, initialObb.quaternion, new THREE.Vector3(1, 1, 1))
+        .invert();
+    }
+
+    const pivot = new THREE.Group();
+    pivot.position.copy(obbFloorBaseCenter(currentObb));
+    pivot.quaternion.copy(currentObb.quaternion);
+    this.scene.add(pivot);
+    pivot.updateMatrixWorld(true);
+
+    const controls = new TransformControls(this.camera, this.renderer.domElement);
+    const mode = annotation.transformMode ?? "translate";
+    annotation.transformMode = mode;
+    controls.setMode(mode ?? "translate");
+    controls.setSpace("world");
+    controls.showX = mode === "translate";
+    controls.showY = mode === "rotate";
+    controls.showZ = mode === "translate";
+    controls.attach(pivot);
+    const helper = controls.getHelper();
+    this.scene.add(helper);
+
+    const pointerWasEnabled = this.controls.pointerControls.enable;
+    const movementWasEnabled = this.controls.fpsMovement.enable;
+    const updateTransform = () => {
+      if (this.currentSplat !== splat || annotation.worldGeneration !== this.worldGeneration) return;
+      pivot.updateWorldMatrix(true, false);
+      const worldDelta = pivot.matrixWorld.clone().multiply(annotation.initialPivotMatrixInverse!);
+      splat.updateWorldMatrix(true, false);
+      const localDelta = splat.matrixWorld.clone().invert().multiply(worldDelta).multiply(splat.matrixWorld);
+      owner.setTransform(objectId, localDelta);
+      this.syncAnnotationObb(annotation, transformObb(initialObb, worldDelta), splat);
+      const identity = new THREE.Matrix4().elements;
+      annotation.transformDirty = !worldDelta.elements.every(
+        (value, index) => Math.abs(value - identity[index]) < 1e-6,
+      );
+      annotation.pill?.setDirty(annotation.transformDirty);
+    };
+    const commitTransform = () => this.updateSpatialObjectForAnnotation(annotation);
+    const onDraggingChanged = (event: { value: unknown }) => {
+      const dragging = Boolean(event.value);
+      this.controls.pointerControls.enable = dragging ? false : pointerWasEnabled;
+      this.controls.fpsMovement.enable = dragging ? false : movementWasEnabled;
+    };
+    const onChange = () => updateTransform();
+    const onMouseUp = () => commitTransform();
+    controls.addEventListener("change", onChange);
+    controls.addEventListener("mouseUp", onMouseUp);
+    controls.addEventListener("dragging-changed", onDraggingChanged);
+    const cleanup = () => {
+      controls.removeEventListener("change", onChange);
+      controls.removeEventListener("mouseUp", onMouseUp);
+      controls.removeEventListener("dragging-changed", onDraggingChanged);
+      this.controls.pointerControls.enable = pointerWasEnabled;
+      this.controls.fpsMovement.enable = movementWasEnabled;
+      controls.detach();
+      controls.dispose();
+      helper.removeFromParent();
+      (helper as THREE.Object3D & { dispose?: () => void }).dispose?.();
+      pivot.removeFromParent();
+      annotation.transformControls = undefined;
+      annotation.transformHelper = undefined;
+      annotation.transformPivot = undefined;
+      annotation.transformCleanup = undefined;
+      if (this.activeTransformAnnotation === annotation) this.activeTransformAnnotation = null;
+    };
+    annotation.transformControls = controls;
+    annotation.transformHelper = helper;
+    annotation.transformPivot = pivot;
+    annotation.transformCleanup = cleanup;
+    this.activeTransformAnnotation = annotation;
+  }
+
+  private setAnnotationTransformMode(annotation: ViewerAnnotation, mode: TransformGizmoMode): void {
+    annotation.transformMode = mode;
+    if (!mode) {
+      annotation.transformControls?.detach();
+      return;
+    }
+    if (!annotation.transformCleanup) this.attachAnnotationTransform(annotation);
+    const controls = annotation.transformControls;
+    const pivot = annotation.transformPivot;
+    if (!controls || !pivot) return;
+    controls.setMode(mode);
+    controls.showX = mode === "translate";
+    controls.showY = mode === "rotate";
+    controls.showZ = mode === "translate";
+    controls.attach(pivot);
+  }
+
+  private stopAnnotationTransform(annotation: ViewerAnnotation): void {
+    annotation.transformCleanup?.();
+  }
+
+  private resetAnnotationTransform(annotation: ViewerAnnotation): void {
+    if (!annotation.initialObb || !annotation.selectionOwner || !annotation.transformObjectId) return;
+    const isSelected = this.selectedTransformAnnotation === annotation;
+    const wasMode = annotation.transformMode;
+    this.stopAnnotationTransform(annotation);
+    annotation.selectionOwner.resetTransform(annotation.transformObjectId);
+    const splat = this.currentSplat;
+    if (splat) this.syncAnnotationObb(annotation, annotation.initialObb, splat);
+    annotation.transformDirty = false;
+    annotation.pill?.setDirty(false);
+    this.updateSpatialObjectForAnnotation(annotation);
+    if (isSelected && wasMode !== null) this.setAnnotationTransformMode(annotation, wasMode ?? "translate");
+  }
+
+  private syncAnnotationObb(annotation: ViewerAnnotation, obb: OBB, splat: SplatMesh): void {
+    annotation.currentObb = new OBB(obb);
+    if (annotation.worldObb) {
+      annotation.worldObb.position.copy(obb.position);
+      annotation.worldObb.quaternion.copy(obb.quaternion);
+      annotation.worldObb.size.copy(obb.size);
+    } else {
+      annotation.worldObb = new OBB(obb);
+    }
+    annotation.position.copy(obbTopSurfaceCenter(obb));
+    if (annotation.helper) {
+      const local = obbWorldToLocal(obb, splat);
+      annotation.helper.position.copy(local.position);
+      annotation.helper.quaternion.copy(local.quaternion);
+    }
+  }
+
+  private updateSpatialObjectForAnnotation(annotation: ViewerAnnotation): void {
+    if (!annotation.worldObb || !this.spatialRegistry?.has(annotation.apartmentId)) return;
+    try {
+      this.spatialRegistry.update(annotation.apartmentId, { worldObb: annotation.worldObb });
+      this.chatController?.inventoryChanged();
+    } catch (error) {
+      console.error(`[registry] Failed to update ${annotation.apartmentId}:`, error);
+    }
   }
 
   /**
