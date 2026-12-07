@@ -1,3 +1,4 @@
+import { resolveObservationMask } from "./multiViewToLifterViews.ts";
 import { CAPTURE_SLOTS, type CaptureSlotId, type PresentationCapture } from "./presentationCaptures.ts";
 import { detectionBoxStyle, observationForView, type MultiViewObjectDetection } from "./multiViewDetection.ts";
 
@@ -78,8 +79,10 @@ const CSS = `
 .pres__view-title{margin-bottom:6px;font-size:12px;font-weight:700;color:#c8d5e2}
 .pres__image-wrap{position:relative;width:100%;line-height:0;background:#080b10;border-radius:5px;overflow:hidden}
 .pres__review-image{display:block;width:100%;height:auto}
+.pres__mask{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 .pres__box{position:absolute;border:2px solid #50dcff;background:rgba(39,196,255,.14);box-shadow:0 0 0 1px rgba(0,0,0,.6);pointer-events:none}
 .pres__view-missing{padding:12px 4px;color:#ffcf83;font-size:12px}
+.pres__mask-toggle{display:flex;align-items:center;gap:6px;width:max-content;margin-bottom:10px;color:#c8d5e2;cursor:pointer}
 .pres__selection-state{margin-top:14px;padding:10px;border-radius:8px;background:#172333;color:#c8d5e2}
 .pres__review-actions{display:flex;justify-content:flex-end;margin-top:12px}
 @media(max-width:820px){.pres__review{inset:3% 3%;grid-template-columns:minmax(150px,220px) minmax(0,1fr);padding:10px}.pres__images{grid-template-columns:1fr}.pres__cards{gap:6px}.pres__card{width:min(29vw,224px);padding:6px}.pres__bar{max-width:100vw}.pres__send{min-width:220px}}
@@ -118,6 +121,7 @@ export class PresentationPanel {
   private readonly cards = new Map<CaptureSlotId, Card>();
   /** What the review DOM was last built from; null while closed or never built. */
   private reviewShown: { detections: PresentationModel["detections"]; captureIds: string; selectedObjectId: string | null; selectionConfirmed: boolean; selectionPlacing: boolean } | null = null;
+  private showMasks = true;
   private noticeTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly flashTimers = new Map<CaptureSlotId, ReturnType<typeof setTimeout>>();
   private disposed = false;
@@ -305,6 +309,7 @@ export class PresentationPanel {
     } else {
       main.append(el("h2", undefined, selected.label), el("p", "pres__description", selected.description));
       const imageGrid = el("div", "pres__images");
+      const overlays: HTMLCanvasElement[] = [];
       for (const slot of CAPTURE_SLOTS) {
         const capture = model.captures.find((entry) => entry?.slot === slot.id) ?? null;
         const observation = observationForView(selected, slot.id);
@@ -328,10 +333,46 @@ export class PresentationPanel {
           const box = el("span", "pres__box");
           Object.assign(box.style, detectionBoxStyle(observation.box));
           box.setAttribute("aria-label", `${slot.title} detection bounding box`);
-          imageWrap.append(image, box);
+          imageWrap.append(image);
+          const mask = resolveObservationMask(observation, capture.snapshot);
+          if (mask) {
+            const canvas = el("canvas", "pres__mask");
+            canvas.width = mask.width;
+            canvas.height = mask.height;
+            const context = canvas.getContext("2d");
+            if (context) {
+              const pixels = context.createImageData(mask.width, mask.height);
+              for (let i = 0; i < mask.data.length; i++) {
+                if (mask.data[i] !== 1) continue;
+                const offset = i * 4;
+                pixels.data[offset] = 46;
+                pixels.data[offset + 1] = 232;
+                pixels.data[offset + 2] = 106;
+                pixels.data[offset + 3] = 120;
+              }
+              context.putImageData(pixels, 0, 0);
+              canvas.hidden = !this.showMasks;
+              canvas.setAttribute("aria-hidden", "true");
+              overlays.push(canvas);
+              imageWrap.append(canvas);
+            }
+          }
+          imageWrap.append(box);
           card.append(imageWrap);
         }
         imageGrid.append(card);
+      }
+      if (overlays.length) {
+        const label = el("label", "pres__mask-toggle");
+        const toggle = el("input");
+        toggle.type = "checkbox";
+        toggle.checked = this.showMasks;
+        toggle.addEventListener("change", () => {
+          this.showMasks = toggle.checked;
+          for (const canvas of overlays) canvas.hidden = !this.showMasks;
+        });
+        label.append(toggle, el("span", undefined, "Show segmentation masks"));
+        main.append(label);
       }
       main.append(imageGrid);
       const states = CAPTURE_SLOTS.map((slot) => {

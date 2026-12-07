@@ -382,8 +382,9 @@ describe("multi-view Gaussian lifter", () => {
 
   test("a non-duplicate co-surface peer wins ambiguous hits, but the consumption cap keeps the target alive", async () => {
     const { splat, snapshot, mask } = plateScene();
-    // Parent-sized peer: contains the target (IoU ~0.25), so it is NOT a duplicate; same depth surface.
-    const peerMask = projectedBoundsMask(snapshot, [-0.8, -0.8, 0], [0.8, 0.8, 0]);
+    // Slightly larger parent: covers the whole target but only ~1.9x its area (IoU ~0.53), so it is neither a
+    // duplicate nor a container (needs >= 2.5x); same depth surface.
+    const peerMask = projectedBoundsMask(snapshot, [-0.55, -0.55, 0], [0.55, 0.55, 0]);
     const lift = (maxPeerHitConsumptionRatio: number) => liftMultiViewGaussians({
       splat: splat as never,
       worldGeneration: GEN,
@@ -1052,7 +1053,7 @@ describe("shadow diagnostics in the lifter", () => {
     // Front mask shrunk by one lattice step: rim Gaussians graze outside it while side/top still see them strongly.
     const grazing = full.map((o) => (o.view === "front" ? { ...o, mask: cubeMask(o.snapshot, 0.4) } : o));
     const baseline = (await run(splat, full)).diagnostics;
-    const result = await run(splat, grazing);
+    const result = await run(splat, grazing, { expandInterior: false });
     const d = result.diagnostics;
 
     assert.ok(d.rejectedBackgroundCount > 0, "the grazing front view must veto some candidates");
@@ -1073,7 +1074,7 @@ describe("shadow diagnostics in the lifter", () => {
   });
 
   test("clean cube: the scorer never rejects a unanimously accepted Gaussian (0 false rejections of 385)", async () => {
-    const d = (await run(buildSplat(), observations(buildSplat()))).diagnostics;
+    const d = (await run(buildSplat(), observations(buildSplat()), { expandInterior: false })).diagnostics;
     assert.equal(d.acceptedCount, 385);
     assert.equal(d.shadowWouldRejectCount, 0);
     assert.equal(d.shadowWouldRescueCount, 0);
@@ -1089,11 +1090,11 @@ describe("shadow diagnostics in the lifter", () => {
         0.08,
       );
       splat.updateMatrixWorld(true);
-      const result = await run(splat, observations(splat), { consensus });
+      const result = await run(splat, observations(splat), { consensus, expandInterior: false });
       return { selected: new Set(result.indices), d: result.diagnostics };
     };
     const cleanSplat = buildSplat();
-    const clean = new Set((await run(cleanSplat, observations(cleanSplat))).indices);
+    const clean = new Set((await run(cleanSplat, observations(cleanSplat), { expandInterior: false })).indices);
     assert.equal(clean.size, 385);
     const faintUnanimous = await lift(0.06, "unanimous");
     const faint = await lift(0.06, "scored");
@@ -1117,7 +1118,7 @@ describe("shadow diagnostics in the lifter", () => {
   test("scored consensus: counts partition the candidates and invalid options are rejected", async () => {
     const splat = buildSplat();
     const grazing = observations(splat).map((o) => (o.view === "front" ? { ...o, mask: cubeMask(o.snapshot, 0.4) } : o));
-    const d = (await run(splat, grazing, { consensus: "scored" })).diagnostics;
+    const d = (await run(splat, grazing, { consensus: "scored", expandInterior: false })).diagnostics;
     assert.equal(
       d.candidateCount,
       d.acceptedCount + d.rejectedBackgroundCount + d.rejectedPeerCount + d.rejectedScaleCount + d.rejectedFloorCount + d.rejectedInsufficientVotesCount,
@@ -1130,8 +1131,8 @@ describe("shadow diagnostics in the lifter", () => {
   test("boundary graze under consensus 'scored': rescues the 19 edge splats and nothing else, never the wall", async () => {
     const splat = buildSplat();
     const grazing = observations(splat).map((o) => (o.view === "front" ? { ...o, mask: cubeMask(o.snapshot, 0.4) } : o));
-    const unanimous = await run(splat, grazing);
-    const scored = await run(splat, grazing, { consensus: "scored" });
+    const unanimous = await run(splat, grazing, { expandInterior: false });
+    const scored = await run(splat, grazing, { consensus: "scored", expandInterior: false });
     const before = new Set(unanimous.indices);
     const after = new Set(scored.indices);
     assert.equal(unanimous.diagnostics.shadowWouldRescueCount, 19);
@@ -1167,5 +1168,225 @@ describe("sampleMaskInterior", () => {
   test("an empty mask yields no samples; a tiny mask yields what it has", () => {
     assert.deepEqual(sampleMaskInterior(rect(10, 10, 0, 0, 0, 0), 5), []);
     assert.ok(sampleMaskInterior(rect(10, 10, 4, 4, 6, 6), 20).length <= 4);
+  });
+});
+
+test("round table silhouettes reduce chair and corner bleed and tighten the upright OBB", async () => {
+  const radius = 0.6;
+  const tabletop: P[] = [];
+  for (let ix = -7; ix <= 7; ix++) for (let iz = -7; iz <= 7; iz++) {
+    const x = ix * 0.08, z = iz * 0.08;
+    if (Math.hypot(x, z) <= radius) tabletop.push([x, 0, z]);
+  }
+  const chairs: P[] = [];
+  const corners: P[] = [];
+  for (const sign of [-1, 1]) {
+    for (const x of [0.49, 0.56, 0.63]) for (const z of [0.49, 0.56, 0.63]) {
+      chairs.push([sign * x, 0, sign * z], [sign * (x - 0.03), -0.22, sign * (z - 0.03)]);
+      corners.push([sign * x, 0, -sign * z]);
+    }
+  }
+  const splat = new SplatMesh([...tabletop, ...chairs, ...corners].map((center) => ({ center })), 0.036);
+  const poses: Array<[ViewObservation["view"], P]> = [
+    ["front", [0, 0.85, 3]], ["side", [3, 0.85, 0]], ["top", [0, 3, 0]],
+  ];
+  const views = poses.map(([view, position]): ViewObservation => {
+    const snapshot = capture(position, splat);
+    const rim = Array.from({ length: 96 }, (_, i) => {
+      const angle = i * 2 * Math.PI / 96;
+      return projectSnapshotPoint(snapshot, { x: radius * Math.cos(angle), y: 0, z: radius * Math.sin(angle) }, GEN).normalized!;
+    });
+    const us = rim.map(({ u }) => u), vs = rim.map(({ v }) => v);
+    const data = new Uint8Array(W * H);
+    for (let y = 0; y < H; y++) {
+      const v = (y + 0.5) / H;
+      const crossings = rim.flatMap((a, i) => {
+        const b = rim[(i + 1) % rim.length];
+        return (a.v > v) !== (b.v > v) ? [a.u + (b.u - a.u) * (v - a.v) / (b.v - a.v)] : [];
+      });
+      if (crossings.length === 2) {
+        const left = Math.ceil(Math.min(...crossings) * W - 0.5);
+        const right = Math.ceil(Math.max(...crossings) * W - 0.5);
+        data.fill(1, y * W + left, y * W + right);
+      }
+    }
+    // Both passes receive the same rectangular detector bounds.
+    const pad = 0.03;
+    const bboxNormalized = [Math.min(...vs) - pad, Math.min(...us) - pad, Math.max(...vs) + pad, Math.max(...us) + pad] as const;
+    return { view, snapshot, visible: true, bboxNormalized, mask: { width: W, height: H, data } };
+  });
+
+  const boxes = await run(splat, views.map((view) => ({ ...view, mask: null })));
+  const silhouettes = await run(splat, views);
+  const chairBleed = (indices: Uint32Array) => indices.filter((i) => i >= tabletop.length && i < tabletop.length + chairs.length).length;
+  const cornerBleed = (indices: Uint32Array) => indices.filter((i) => i >= tabletop.length + chairs.length).length;
+  assert.ok(chairBleed(silhouettes.indices) < chairBleed(boxes.indices), "silhouettes should keep fewer chair splats");
+  assert.ok(cornerBleed(silhouettes.indices) < cornerBleed(boxes.indices), "silhouettes should keep fewer corner splats");
+  assert.ok(silhouettes.indices.filter((i) => i < tabletop.length).length >= tabletop.length * 0.9);
+  assert.ok(boxes.obb && silhouettes.obb);
+  assert.equal(silhouettes.obb.method, "upright");
+  const horizontalArea = ({ x, z }: THREE.Vector3) => x * z;
+  assert.ok(horizontalArea(silhouettes.obb.obb.size) < horizontalArea(boxes.obb.obb.size));
+});
+
+describe("resting cushion: enclosing container peers and back-shell expansion", () => {
+  const r1 = (value: number) => Math.round(value * 100) / 100;
+  const solidBox = (min: P, max: P, step = 0.05): P[] => {
+    const points: P[] = [];
+    for (let x = min[0]; x <= max[0] + 1e-6; x += step) for (let y = min[1]; y <= max[1] + 1e-6; y += step) {
+      for (let z = min[2]; z <= max[2] + 1e-6; z += step) points.push([r1(x), r1(y), r1(z)]);
+    }
+    return points;
+  };
+  const PILLOW_MIN: P = [-0.2, -0.1, -0.15];
+  const PILLOW_MAX: P = [0.2, 0.1, 0.15];
+  const WHITE: [number, number, number] = [0.9, 0.9, 0.9];
+  const BROWN: [number, number, number] = [0.35, 0.2, 0.1];
+  const SOFA: [number, number, number] = [0.2, 0.25, 0.4];
+  const up: P = [0, 1, 0];
+  // Front/side/top views all look at the cushion from one (front-right-top) hemisphere.
+  const poses: Array<[LiftView, P, P | undefined]> = [
+    ["front", [0, 1.2, 2.6], up], ["side", [2.6, 1.2, 0], up], ["top", [0, 3, 0], undefined],
+  ];
+
+  function scene() {
+    const pillow = solidBox(PILLOW_MIN, PILLOW_MAX);
+    const brown = solidBox([0.25, -0.1, 0.2], [0.65, 0.1, 0.5]); // front-right neighbour whose silhouette overlaps the target's rim in every view
+    // Sofa: seat slab under both cushions and a back slab behind them.
+    const seat = solidBox([-1, -0.2, -0.45], [1, -0.15, 0.4]);
+    const back = solidBox([-1, -0.15, -0.5], [1, 0.45, -0.45]);
+    const sofa = [...seat, ...back];
+    const gaussians = [
+      ...pillow.map((center) => ({ center, color: WHITE })),
+      ...brown.map((center) => ({ center, color: BROWN })),
+      ...sofa.map((center) => ({ center, color: SOFA })),
+    ];
+    const splat = new SplatMesh(gaussians, 0.06);
+    splat.updateMatrixWorld(true);
+    const pad = 0.06; // masks cover the whole object, splat radius included
+    const views = poses.map(([view, position, upVector]): ViewObservation => {
+      const snapshot = capture(position, splat, GEN, upVector);
+      return {
+        view, snapshot, visible: true,
+        mask: projectedBoundsMask(snapshot, [PILLOW_MIN[0] - pad, PILLOW_MIN[1] - pad, PILLOW_MIN[2] - pad], [PILLOW_MAX[0] + pad, PILLOW_MAX[1] + pad, PILLOW_MAX[2] + pad]),
+      };
+    });
+    const peers = (spec: Array<[string, P, P]>): PeerViewObservation[] =>
+      views.flatMap(({ view, snapshot }) => spec.map(([objectId, min, max]): PeerViewObservation =>
+        ({ objectId, view, snapshot, visible: true, mask: projectedBoundsMask(snapshot, min, max) })));
+    return { splat, pillow, brown, sofa, views, peers };
+  }
+
+  test("a large enclosing sofa peer is skipped as a container while the adjacent brown pillow still carves its boundary", async () => {
+    const { splat, pillow, brown, sofa, views, peers } = scene();
+    const peerObjects = peers([
+      ["sofa", [-1.06, -0.26, -0.56], [1.06, 0.51, 0.46]],
+      ["brown pillow", [0.19, -0.16, 0.14], [0.71, 0.16, 0.56]],
+    ]);
+    const result = await liftMultiViewGaussians({ splat: splat as never, worldGeneration: GEN, views, peerObjects, options: { raysPerView: 120 } });
+    const selected = new Set(result.indices);
+
+    assert.deepEqual(result.diagnostics.containerPeerIds, ["sofa"], "only the enclosing sofa is a container");
+    assert.deepEqual(result.diagnostics.duplicatePeerIds, []);
+
+    const pillowSplats = pillow.map((_, i) => i);
+    const kept = pillowSplats.filter((i) => selected.has(i)).length;
+    assert.ok(kept >= pillow.length * 0.7, `pillow recall ${kept}/${pillow.length}`);
+    // The pillow's back and bottom shells survive the sofa's co-surface seams.
+    const bottomBack = pillow.map((p, i) => ({ p, i })).filter(({ p }) => p[1] <= -0.05 || p[2] <= -0.1);
+    const bottomBackKept = bottomBack.filter(({ i }) => selected.has(i)).length;
+    assert.ok(bottomBackKept >= bottomBack.length * 0.7, `back/bottom recall ${bottomBackKept}/${bottomBack.length}`);
+
+    // The adjacent sibling stays an active peer: none of its splats are lifted.
+    brown.forEach((_, i) => assert.ok(!selected.has(pillow.length + i), `brown pillow splat ${i} must stay with its own object`));
+    // Nor is the sofa dragged along (colour veto keeps the seat/back slabs out of the expansion).
+    const sofaStart = pillow.length + brown.length;
+    const sofaTaken = sofa.filter((_, i) => selected.has(sofaStart + i)).length;
+    assert.ok(sofaTaken <= sofa.length * 0.02, `sofa splats lifted: ${sofaTaken}/${sofa.length}`);
+  });
+
+  test("a thick cushion seen from one hemisphere keeps its back/bottom half instead of collapsing to a wafer", async () => {
+    const { splat, pillow, views } = scene();
+    const lift = (expandInterior: boolean) => liftMultiViewGaussians({ splat: splat as never, worldGeneration: GEN, views, options: { raysPerView: 120, expandInterior } });
+    const wafer = await lift(false);
+    const full = await lift(true);
+    const extent = (indices: Uint32Array) => {
+      const picked = [...indices].filter((i) => i < pillow.length).map((i) => pillow[i]);
+      return {
+        count: picked.length,
+        minY: Math.min(...picked.map((p) => p[1])),
+        minZ: Math.min(...picked.map((p) => p[2])),
+        minX: Math.min(...picked.map((p) => p[0])),
+      };
+    };
+    const before = extent(wafer.indices);
+    const after = extent(full.indices);
+    assert.equal(wafer.diagnostics.expandedCount, 0);
+    assert.ok(full.diagnostics.expandedCount > 0, "the hidden shell is admitted by the local expansion");
+    assert.ok(after.count > before.count);
+    assert.ok(after.count >= pillow.length * 0.9, `recall ${after.count}/${pillow.length}`);
+    // Full thickness retained on every axis the cameras only see the near side of.
+    assert.ok(after.minY <= PILLOW_MIN[1] + 0.05, `bottom reached: minY=${after.minY}`);
+    assert.ok(after.minZ <= PILLOW_MIN[2] + 0.05, `back reached: minZ=${after.minZ}`);
+    assert.ok(after.minX <= PILLOW_MIN[0] + 0.05, `far side reached: minX=${after.minX}`);
+    // Invariants: indices stay ascending/unique and the diagnostics still partition the candidates.
+    assert.deepEqual([...full.indices], [...new Set(full.indices)].sort((a, b) => a - b));
+    const d = full.diagnostics;
+    assert.equal(d.candidateCount, d.acceptedCount + d.rejectedBackgroundCount + d.rejectedPeerCount + d.rejectedScaleCount + d.rejectedFloorCount + d.rejectedInsufficientVotesCount);
+  });
+
+  test("houndstooth pillow: a right lobe under the brown pillow's 2D box is recovered by colour while the brown splats stay out", async () => {
+    const BLACK: [number, number, number] = [0.05, 0.05, 0.05];
+    const step = 0.05;
+    // Black/white checker lattice: every splat is far (> 0.15) from the brown pillow's colour.
+    const houndstooth = solidBox(PILLOW_MIN, PILLOW_MAX).map((center) => {
+      const parity = (Math.round((center[0] - PILLOW_MIN[0]) / step) + Math.round((center[1] - PILLOW_MIN[1]) / step) + Math.round((center[2] - PILLOW_MIN[2]) / step)) % 2;
+      return { center, color: parity === 0 ? WHITE : BLACK };
+    });
+    const brown = solidBox([0.25, -0.1, 0.2], [0.65, 0.1, 0.5]);
+    const splat = new SplatMesh([
+      ...houndstooth,
+      ...brown.map((center) => ({ center, color: BROWN })),
+    ], 0.06);
+    splat.updateMatrixWorld(true);
+    const pad = 0.06;
+    const views = poses.map(([view, position, upVector]): ViewObservation => {
+      const snapshot = capture(position, splat, GEN, upVector);
+      return {
+        view, snapshot, visible: true,
+        mask: projectedBoundsMask(snapshot, [PILLOW_MIN[0] - pad, PILLOW_MIN[1] - pad, PILLOW_MIN[2] - pad], [PILLOW_MAX[0] + pad, PILLOW_MAX[1] + pad, PILLOW_MAX[2] + pad]),
+      };
+    });
+    // The brown pillow's detection box reaches x = 0.07, i.e. over the pillow's right ~35%.
+    const peerSpec: Array<[string, P, P]> = [
+      ["brown pillow", [0.07, -0.16, 0.14], [0.71, 0.16, 0.56]],
+    ];
+    const peerObjects = views.flatMap(({ view, snapshot }) => peerSpec.map(([objectId, min, max]): PeerViewObservation =>
+      ({ objectId, view, snapshot, visible: true, mask: projectedBoundsMask(snapshot, min, max) })));
+    const result = await liftMultiViewGaussians({ splat: splat as never, worldGeneration: GEN, views, peerObjects, options: { raysPerView: 120 } });
+    const selected = new Set(result.indices);
+
+    const rightLobe = houndstooth.map((g, i) => ({ g, i })).filter(({ g }) => g.center[0] >= 0.07);
+    assert.ok(rightLobe.length > 0);
+    const lobeKept = rightLobe.filter(({ i }) => selected.has(i)).length;
+    assert.ok(lobeKept >= rightLobe.length * 0.9, `right lobe recall ${lobeKept}/${rightLobe.length}`);
+    const kept = houndstooth.filter((_, i) => selected.has(i)).length;
+    assert.ok(kept >= houndstooth.length * 0.9, `pillow recall ${kept}/${houndstooth.length}`);
+
+    assert.ok(result.diagnostics.colorRescuedCount > 0, "the colour guard returned peer-claimed splats to the target");
+    const brownLeaked = brown.filter((_, i) => selected.has(houndstooth.length + i)).length;
+    assert.equal(brownLeaked, 0, "no brown pillow splat may leak into the houndstooth pillow");
+  });
+
+  test("small compact objects keep their own body Gaussians: the scale fence is floored at 0.15", async () => {
+    const points = solidBox([-0.1, -0.05, -0.1], [0.1, 0.05, 0.1], 0.05);
+    const splat = new SplatMesh(points.map((center, i) => ({ center, ...(i === 0 ? { scales: [0.14, 0.14, 0.14] as [number, number, number] } : {}) })), 0.03);
+    splat.updateMatrixWorld(true);
+    const views = poses.map(([view, position, upVector]): ViewObservation => {
+      const snapshot = capture(position, splat, GEN, upVector);
+      return { view, snapshot, visible: true, mask: projectedBoundsMask(snapshot, [-0.16, -0.11, -0.16], [0.16, 0.11, 0.16]) };
+    });
+    const result = await liftMultiViewGaussians({ splat: splat as never, worldGeneration: GEN, views, options: { raysPerView: 60, expandInterior: false } });
+    assert.equal(result.diagnostics.rejectedScaleCount, 0, "a 0.14 primitive on a ~0.2 m object is its own body, not an outlier");
   });
 });

@@ -25,7 +25,8 @@ function parseOptions(search: string): DemoOptions {
   const params = new URLSearchParams(search);
   const options: DemoOptions = {};
   options.inferenceEnabled = !isDemoInferenceSuppressed(search, true);
-  if (params.get("present") === "1") options.presentation = true;
+  options.presentation = params.get("present") === "1";
+  options.multiViewReview = options.inferenceEnabled;
   const mode = Number(params.get("mode"));
   if (mode === 1 || mode === 2 || mode === 3) options.mode = mode as InferenceMode;
   const delay = Number(params.get("delay"));

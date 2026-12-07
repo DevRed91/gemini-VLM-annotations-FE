@@ -1,3 +1,4 @@
+import { validateRleMask, type RleMask } from "../segmentation/contract.ts";
 import { Matrix4, Quaternion, Vector3 } from "three";
 import type { CaptureSlotId, PresentationCapture } from "./presentationCaptures.ts";
 import type { ViewSnapshot } from "../viewer/ViewSnapshot.ts";
@@ -13,6 +14,7 @@ export interface MultiViewObservation {
   readonly view: CaptureSlotId;
   readonly visible: boolean;
   readonly box: NormalizedDetectionBox | null;
+  readonly mask?: RleMask | null;
 }
 
 export interface MultiViewObjectDetection {
@@ -50,8 +52,19 @@ function parseBox(value: unknown): NormalizedDetectionBox | null {
   return Object.freeze({ xMin: value.xMin, yMin: value.yMin, xMax: value.xMax, yMax: value.yMax });
 }
 
+function parseMask(value: unknown): RleMask | null {
+  if (!isRecord(value) || !Number.isSafeInteger(value.width) || !Number.isSafeInteger(value.height) ||
+      !Number.isSafeInteger(Number(value.width) * Number(value.height))) return null;
+  try {
+    const mask = validateRleMask(value);
+    return Object.freeze({ ...mask, counts: Object.freeze([...mask.counts]) });
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Validate the backend response without repairing malformed detections.
+ * Validate the backend response, treating an invalid optional mask as unavailable.
  * Boxes use normalized top-left image coordinates: x grows right and y grows down.
  */
 export function parseMultiViewDetectionResponse(value: unknown): readonly MultiViewObjectDetection[] {
@@ -73,13 +86,14 @@ export function parseMultiViewDetectionResponse(value: unknown): readonly MultiV
         throw new TypeError(`Gemini object ${entry.id} has an invalid observation at index ${observationIndex}`);
       }
       seenViews.add(item.view);
+      const includesMask = Object.hasOwn(item, "mask");
       if (!item.visible) {
         if (item.box !== null) throw new TypeError(`Gemini object ${entry.id} has a box for an invisible observation`);
-        return Object.freeze({ view: item.view as CaptureSlotId, visible: false, box: null });
+        return Object.freeze({ view: item.view as CaptureSlotId, visible: false, box: null, ...(includesMask ? { mask: null } : {}) });
       }
       const box = parseBox(item.box);
       if (!box) throw new TypeError(`Gemini object ${entry.id} has an invalid ${item.view} bounding box`);
-      return Object.freeze({ view: item.view as CaptureSlotId, visible: true, box });
+      return Object.freeze({ view: item.view as CaptureSlotId, visible: true, box, ...(includesMask ? { mask: parseMask(item.mask) } : {}) });
     });
     if (observations.length < 1 || observations.length > 3) throw new TypeError(`Gemini object ${entry.id} must have one to three observations`);
     if (!observations.some((observation) => observation.visible)) throw new TypeError(`Gemini object ${entry.id} has no visible detection`);
@@ -139,6 +153,8 @@ export interface MultiViewDetectionRequest {
     /** Dimensions of `image` (the bounded request copy); aspect ratio equals the original snapshot's. */
     readonly imageWidth: number;
     readonly imageHeight: number;
+    /** Present when the upload was shrunk. Masks still align to this frozen frame. */
+    readonly snapshotSize?: { readonly width: number; readonly height: number };
     readonly image: string;
     readonly camera?: MultiViewCameraPayload;
   }[];
@@ -233,16 +249,21 @@ function describeDataUrl(dataUrl: string): { mimeType: string; base64Chars: numb
 
 function buildBody(captures: readonly PresentationCapture[], images: readonly RequestImage[]): MultiViewDetectionRequest {
   return {
-    views: captures.map((capture, index) => ({
-      view: capture.slot,
-      captureId: capture.id,
-      capturedAt: capture.capturedAtIso,
-      snapshotId: capture.snapshot.id,
-      imageWidth: images[index].width,
-      imageHeight: images[index].height,
-      image: images[index].dataUrl,
-      camera: buildCameraPayload(capture.snapshot),
-    })),
+    views: captures.map((capture, index) => {
+      const { width, height } = capture.snapshot.image;
+      const image = images[index];
+      return {
+        view: capture.slot,
+        captureId: capture.id,
+        capturedAt: capture.capturedAtIso,
+        snapshotId: capture.snapshot.id,
+        imageWidth: image.width,
+        imageHeight: image.height,
+        ...(image.width !== width || image.height !== height ? { snapshotSize: { width, height } } : {}),
+        image: image.dataUrl,
+        camera: buildCameraPayload(capture.snapshot),
+      };
+    }),
   };
 }
 

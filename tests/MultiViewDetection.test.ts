@@ -7,6 +7,7 @@ import {
   MultiViewDetectionWorkflow,
   observationForView,
   parseMultiViewDetectionResponse,
+  type MultiViewDetectionRequest,
   requestMultiViewDetections,
 } from "../src/demo/multiViewDetection.ts";
 import type { PresentationCapture } from "../src/demo/presentationCaptures.ts";
@@ -42,6 +43,22 @@ test("parses valid detections, empty responses and explicit missing observations
   assert.equal(result[0].observations[1].box, null);
   assert.deepEqual(parseMultiViewDetectionResponse({ objects: [] }), []);
   assert.equal(parseMultiViewDetectionResponse({ objects: [{ ...detection, observations: [detection.observations[0]] }] }).length, 1);
+});
+
+test("keeps valid RLE and turns malformed mask data into a box fallback", () => {
+  const valid = { width: 4, height: 4, counts: [0, 1, 15] };
+  for (const [mask, expected] of [
+    [valid, valid], [null, null], [{ ...valid, width: 0 }, null],
+    [{ width: 2.5, height: 4, counts: [10] }, null],
+    [{ ...valid, counts: [17, -1] }, null],
+    [{ ...valid, counts: [0.5, 15.5] }, null],
+    [{ ...valid, counts: [15] }, null],
+  ]) {
+    const result = parseMultiViewDetectionResponse({ objects: [{
+      ...detection, observations: [{ view: "front", visible: true, box, mask }],
+    }] });
+    assert.deepEqual(result[0].observations[0], { view: "front", visible: true, box, mask: expected });
+  }
 });
 
 test("rejects malformed boxes, duplicate IDs, duplicate views and invalid missing observations", () => {
@@ -84,9 +101,11 @@ test("workflow gates sending, blocks duplicate submissions, and retries after fa
 test("review requires explicit selection, supports switching, and preserves the selected captures on confirmation", () => {
   const workflow = new MultiViewDetectionWorkflow();
   const captures = [capture("front"), capture("side"), capture("top")];
+  const targetMask = { width: 4, height: 4, counts: [5, 2, 2, 2, 5] };
+  const peerMask = { width: 4, height: 4, counts: [0, 1, 15] };
   const objects = parseMultiViewDetectionResponse({ objects: [
-    detection,
-    { ...detection, id: "object_02", label: "Brown cushion", observations: [{ view: "front", visible: true, box }] },
+    { ...detection, observations: [{ view: "front", visible: true, box, mask: peerMask }] },
+    { ...detection, id: "object_02", label: "Brown cushion", observations: [{ view: "front", visible: true, box, mask: targetMask }] },
   ] });
   const request = workflow.beginRequest()!;
   workflow.resolveRequest(request, objects);
@@ -97,7 +116,8 @@ test("review requires explicit selection, supports switching, and preserves the 
   const selected = workflow.confirm(captures, "2026-11-13T10:00:00.000Z");
   assert.equal(selected?.objectId, "object_02");
   assert.deepEqual(selected?.peerDetections.map((peer) => peer.id), ["object_01"]);
-  assert.notEqual(selected?.peerDetections[0], undefined);
+  assert.deepEqual(selected?.observations[0].mask, targetMask);
+  assert.deepEqual(selected?.peerDetections[0].observations[0].mask, peerMask);
   assert.equal(selected?.captures.length, 3);
   assert.equal(selected?.captures[0].snapshot.id, captures[0].snapshot.id);
   assert.equal(selected?.captures[0].snapshot.camera.position.x, 1);
@@ -190,8 +210,9 @@ test("re-encodes bounded request copies, keeps aspect ratio and leaves the origi
     }) as typeof fetch,
   });
   assert.deepEqual(calls[0], [2000, 1500, 0.85]);
-  const sent = JSON.parse(sentBody) as { views: Array<{ imageWidth: number; imageHeight: number }> };
+  const sent = JSON.parse(sentBody) as MultiViewDetectionRequest;
   assert.deepEqual([sent.views[0].imageWidth, sent.views[0].imageHeight], [1700, 1275]);
+  assert.deepEqual(sent.views.map((view) => view.snapshotSize), captures.map(() => ({ width: 2000, height: 1500 })));
   assert.ok(new TextEncoder().encode(sentBody).byteLength <= 4_800_000);
   assert.deepEqual(captures.map((item) => item.snapshot.image.dataUrl), originals);
   assert.equal(captures[0].snapshot.image.width, 2000);

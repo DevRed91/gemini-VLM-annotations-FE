@@ -80,6 +80,11 @@ export interface MultiViewLiftOptions {
    * grazing view cannot veto a Gaussian that the other views see strongly. Shadow counters are reported in both modes.
    */
   consensus?: "unanimous" | "scored";
+  /**
+   * After Stage B, admit unclaimed all-abstain candidates (hidden behind the visible shell in every view) that sit
+   * within a few primitive radii of an accepted seed and inside the seeds' AABB. Default true.
+   */
+  expandInterior?: boolean;
   /** Background-score prior for the `"scored"` rule: faint Gaussians must out-score it. Default 0.05. */
   scoredBackgroundPrior?: number;
 }
@@ -137,6 +142,12 @@ export interface MultiViewLiftDiagnostics {
   readonly excludedPeerViews: number;
   /** Peer object ids ignored as duplicate/parent labels of the target (mask IoU >= duplicatePeerIoU in every shared view). */
   readonly duplicatePeerIds: readonly string[];
+  /** Peer object ids skipped because they enclose the target (>= 0.8 of its pixels in every shared view, >= 2.5x its area): a sofa around a pillow. */
+  readonly containerPeerIds: readonly string[];
+  /** Gaussians admitted by the local 3D interior/back-shell expansion after Stage B (hidden behind the visible shell in every view). */
+  readonly expandedCount: number;
+  /** Gaussians recovered because a peer's box/surface claimed them although their colour clearly matches the target's seeds. */
+  readonly colorRescuedCount: number;
   /** Views where the peer-consumption cap returned some peer-claimed hits to the target. */
   readonly peerOwnershipCappedViews: readonly LiftView[];
   /** Effective per-view Stage B depth thresholds (scene units). */
@@ -179,6 +190,7 @@ interface ResolvedOptions {
   dominantLayer: boolean;
   consensus: "unanimous" | "scored";
   scoredBackgroundPrior: number;
+  expandInterior: boolean;
 }
 
 function resolveOptions(options: MultiViewLiftOptions = {}): ResolvedOptions {
@@ -196,6 +208,7 @@ function resolveOptions(options: MultiViewLiftOptions = {}): ResolvedOptions {
     uvLookupSpacingFactor: options.uvLookupSpacingFactor ?? 5,
     dominantLayer: options.dominantLayer ?? false,
     consensus: options.consensus ?? "unanimous",
+    expandInterior: options.expandInterior ?? true,
     scoredBackgroundPrior: options.scoredBackgroundPrior ?? DEFAULT_SCORED_BACKGROUND_PRIOR,
   };
   if (!Number.isInteger(resolved.raysPerView) || resolved.raysPerView < 1) {
@@ -452,6 +465,8 @@ interface GaussianCandidate {
   readonly horizontalScale: number;
   /** Splat opacity as reported by the scan (already >= minOpacity). */
   readonly opacity: number;
+  /** DC colour (linear sh0 as Spark decodes it) when the scan provides one. */
+  readonly color: readonly [number, number, number] | null;
 }
 
 export type CandidateVoteStatus = "positive" | "background" | "peer" | "abstain";
@@ -676,6 +691,63 @@ const FLOOR_SEPARATION_MARGINS = 3;
 const FLOOR_WIDE_EXTENT_FRACTION = 0.04;
 
 const OVERLAP_GRID = 64;
+/** A peer is a container (not a competitor) when it covers this fraction of the target's pixels in every shared view... */
+const CONTAINER_ENCLOSURE_FRACTION = 0.8;
+/** ...and is at least this many times the target's area. */
+const CONTAINER_MIN_AREA_RATIO = 2.5;
+/** Absolute floor (scene units) of the max-axis primitive scale fence so compact objects keep their own body Gaussians. */
+const MIN_SCALE_FENCE = 0.15;
+/** Each interior-expansion hop reaches at most this many median primitive radii from a frontier centre. */
+const EXPANSION_RADIUS_FACTOR = 1.8;
+/** Interior expansion is a bounded breadth-first growth of at most this many hops from the accepted seeds. */
+const EXPANSION_MAX_HOPS = 4;
+/** The support-plane cutoff sits this many median primitive radii below the lowest Stage A surface hit. */
+const EXPANSION_FLOOR_SLACK = 0.5;
+/** The evidence box (seeds + colour-rescued splats) is grown by this many median primitive radii to bound the expansion. */
+const EXPANSION_BOX_SLACK = 0.5;
+/** An expansion candidate whose DC colour is farther than this (RGB distance) from the seed it grows from is not admitted. */
+const EXPANSION_COLOR_VETO = 0.45;
+/**
+ * A splat inside a peer's box is not owned/hidden by that peer when its DC colour is closer to the target's accepted
+ * seed colours than to the peer's surface colours by more than this RGB margin.
+ */
+const PEER_COLOR_MARGIN = 0.15;
+/** A peer surface hit takes the colour of the nearest splat within this many median primitive radii. */
+const PEER_HIT_COLOR_RADIUS_FACTOR = 4;
+/** Colour palettes (target seeds, peer hits) are deduplicated on this RGB grid. */
+const COLOR_PALETTE_QUANTUM = 0.04;
+/** A target seed colour bin must hold at least this share of the coloured seeds to define the palette or grow the expansion. */
+const MIN_SEED_PALETTE_SHARE = 0.05;
+/** Upper bound on splats retained near peer surface hits for colour lookup. */
+const MAX_PEER_PROBES = 250_000;
+
+type Rgb = readonly [number, number, number];
+
+const rgbDistance = (a: Rgb, b: Rgb): number => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+
+/** Smallest RGB distance from `color` to any palette entry (Infinity for an empty palette). */
+function paletteDistance(color: Rgb, palette: readonly Rgb[]): number {
+  let best = Infinity;
+  for (const entry of palette) best = Math.min(best, rgbDistance(color, entry));
+  return best;
+}
+
+const colorBinKey = (color: Rgb): string => color.map((channel) => Math.round(channel / COLOR_PALETTE_QUANTUM)).join(",");
+
+/**
+ * Deduplicate colours on a coarse grid so per-candidate palette lookups stay cheap. With `minShare` > 0, bins
+ * holding less than that fraction of the colours are dropped (a few padded-mask neighbours that leaked into the
+ * seeds must not define what the target looks like).
+ */
+function quantizePalette(colors: readonly Rgb[], minShare = 0): Rgb[] {
+  const bins = new Map<string, { color: Rgb; count: number }>();
+  for (const color of colors) {
+    const key = colorBinKey(color);
+    const bin = bins.get(key);
+    if (bin) bin.count++; else bins.set(key, { color, count: 1 });
+  }
+  return [...bins.values()].filter((bin) => bin.count >= minShare * colors.length).map((bin) => bin.color);
+}
 
 /** Inward reach of a tucked-in peer's ownership envelope under the target's overhang, as a fraction of target extent. */
 const UNDERHANG_REACH_FRACTION = 0.1;
@@ -683,6 +755,27 @@ const UNDERHANG_REACH_FRACTION = 0.1;
 const UNDERHANG_ENVELOPE_RADIUS_SLABS = 1.5;
 /** Footprint coverage a sub-tabletop boundary splat needs to count as target when below-slab peers exist. */
 const UNDERHANG_MIN_COVERAGE = 0.5;
+
+/** Enclosure of `target` by `peer` on the shared grid: fraction of target pixels the peer covers, and the peer/target area ratio. */
+function maskEnclosure(target: DecodedMask, peer: DecodedMask): { covered: number; areaRatio: number } {
+  let targetCount = 0;
+  let peerCount = 0;
+  let both = 0;
+  for (let y = 0; y < OVERLAP_GRID; y++) {
+    const v = (y + 0.5) / OVERLAP_GRID;
+    for (let x = 0; x < OVERLAP_GRID; x++) {
+      const u = (x + 0.5) / OVERLAP_GRID;
+      const inTarget = maskAt(target, u, v);
+      const inPeer = maskAt(peer, u, v);
+      if (inTarget) targetCount++;
+      if (inPeer) peerCount++;
+      if (inTarget && inPeer) both++;
+    }
+  }
+  return targetCount === 0
+    ? { covered: 0, areaRatio: 0 }
+    : { covered: both / targetCount, areaRatio: peerCount / targetCount };
+}
 
 /** Foreground IoU of two masks compared on a common normalized grid (resolutions may differ). */
 function maskIoU(a: DecodedMask, b: DecodedMask): number {
@@ -997,6 +1090,28 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
     }
   }
 
+  // ---- enclosing container guard: a much larger peer whose mask swallows the
+  // target in every shared view (a sofa around a pillow) co-surfaces with the
+  // target's seams and would steal them. Adjacent siblings (a second pillow)
+  // do not enclose the target and stay active to carve the shared boundary.
+  const containerPeerIds: string[] = [];
+  {
+    const byObject = new Map<string, PeerState[]>();
+    for (const peer of peerStates) byObject.set(peer.objectId, [...(byObject.get(peer.objectId) ?? []), peer]);
+    for (const [objectId, group] of byObject) {
+      const encloses = group.every((peer) => {
+        const target = states.find((state) => state.view === peer.view)!;
+        const { covered, areaRatio } = maskEnclosure(target.mask, peer.mask);
+        return covered >= CONTAINER_ENCLOSURE_FRACTION && areaRatio >= CONTAINER_MIN_AREA_RATIO;
+      });
+      if (encloses) containerPeerIds.push(objectId);
+    }
+    if (containerPeerIds.length > 0) {
+      const skip = new Set(containerPeerIds);
+      for (let i = peerStates.length - 1; i >= 0; i--) if (skip.has(peerStates[i].objectId)) peerStates.splice(i, 1);
+    }
+  }
+
   // ---- Stage A: sparse mask-constrained raycasts
   const cast = input.cast ?? createSplatCaster(splat);
   const hitOwner: Array<{ state: ViewState; sample: DepthSample }> = [];
@@ -1160,6 +1275,9 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
       peerSurfaceHitsRemoved,
       excludedPeerViews,
       duplicatePeerIds,
+      containerPeerIds,
+      expandedCount: 0,
+      colorRescuedCount: 0,
       peerOwnershipCappedViews,
       depthToleranceByView,
       rejectedInsufficientVotesCount: 0,
@@ -1189,7 +1307,26 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
   const centre = new THREE.Vector3();
   const candidates: GaussianCandidate[] = [];
   let scannedCount = 0;
-  splat.forEachSplat((index, center, scales, quaternion, opacity) => {
+  // Splats near each peer's surface hits keep their DC colour so the peer's palette can be read off later
+  // (peer hits are raycast points and carry no colour of their own). Peer boxes may reach outside the target box.
+  const peerHitBoxes: THREE.Box3[] = [];
+  {
+    const byPeer = new Map<string, THREE.Vector3[]>();
+    for (const peer of peerStates) {
+      const points = byPeer.get(peer.objectId) ?? [];
+      for (const sample of peer.samples) points.push(new THREE.Vector3(sample.point.x, sample.point.y, sample.point.z));
+      byPeer.set(peer.objectId, points);
+    }
+    for (const points of byPeer.values()) {
+      if (points.length === 0) continue;
+      const peerBox = new THREE.Box3().setFromPoints(points);
+      const peerSize = peerBox.getSize(new THREE.Vector3());
+      peerBox.expandByScalar(Math.max(options.bboxPaddingRatio * Math.max(peerSize.x, peerSize.y, peerSize.z), pad));
+      peerHitBoxes.push(peerBox);
+    }
+  }
+  const peerProbes: Array<{ x: number; y: number; z: number; color: Rgb }> = [];
+  splat.forEachSplat((index, center, scales, quaternion, opacity, splatColor) => {
     scannedCount++;
     // Spark reuses callback objects between invocations: copy immediately.
     centre.copy(center).applyMatrix4(world);
@@ -1197,6 +1334,13 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
     if (!Number.isSafeInteger(index) || index < 0 || index >= numSplats) return;
     if (!Number.isFinite(centre.x) || !Number.isFinite(centre.y) || !Number.isFinite(centre.z)) return;
     if (!(alpha >= options.minOpacity)) return;
+    if (
+      peerHitBoxes.length > 0 && peerProbes.length < MAX_PEER_PROBES && splatColor &&
+      [splatColor.r, splatColor.g, splatColor.b].every(Number.isFinite) &&
+      peerHitBoxes.some((peerBox) => peerBox.containsPoint(centre))
+    ) {
+      peerProbes.push({ x: centre.x, y: centre.y, z: centre.z, color: [splatColor.r, splatColor.g, splatColor.b] });
+    }
     if (!box.containsPoint(centre)) return;
     // Cheap rejects are done: only now pay for copying the reused callback objects.
     const scale = scales.clone();
@@ -1213,6 +1357,9 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
       verticalScale: sigma.vertical,
       horizontalScale: sigma.horizontal,
       opacity: alpha,
+      color: splatColor && [splatColor.r, splatColor.g, splatColor.b].every(Number.isFinite)
+        ? [splatColor.r, splatColor.g, splatColor.b]
+        : null,
     });
   });
 
@@ -1260,6 +1407,7 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
   const scaleIqr = scaleQ3 - scaleQ1;
   const scaleFence = Math.max(
     scaleQ3 + 3 * Math.max(scaleIqr, scaleQ3 * 0.25, 1e-6),
+    MIN_SCALE_FENCE,
     maxExtent * 0.25,
   );
   let slabScaleExempt = 0;
@@ -1347,17 +1495,24 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
   // ---- Stage B: projective mask + occlusion + peer-ownership consensus
   const accepted: number[] = [];
   const acceptedCenters: THREE.Vector3[] = [];
-  let rejectedBackground = 0;
-  let rejectedPeer = 0;
-  let rejectedInsufficient = 0;
+  const counts = { peer: 0, background: 0, insufficient: 0 };
   let abstainedOccluded = 0;
   let scoredAccepted = 0;
   let shadowWouldRescue = 0;
   let shadowWouldReject = 0;
-  for (const candidate of scaleEligible) {
+  type VoteCategory = "accepted" | "peer" | "background" | "insufficient";
+
+  /**
+   * Judge one candidate in every voting view. `ignorePeer`, when given, is consulted only for a peer that would
+   * hide or claim the candidate; returning true makes that peer abstain from it (colour-aware ownership guard).
+   */
+  const evaluate = (candidate: GaussianCandidate, ignorePeer: ((objectId: string) => boolean) | null) => {
     const { x, y, z } = candidate.center;
     const views: CandidateViewVote[] = [];
     let occluded = false;
+    let hiddenByPeer = false;
+    let peerTouched = false; // some peer hid or claimed this candidate in some view
+    let guardFired = false; // `ignorePeer` overrode at least one such peer
     // Strictly |y - upperSurfaceY| <= slabTolerance: anything lower is never shielded from peers.
     const candidateOnUpperSlab = onUpperSlab(y);
     const candidateUnderhang = y < underhangBelowY;
@@ -1433,6 +1588,11 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
         const peerCoverage = maskCoverage(peer.mask, u, v, sigma.u, sigma.v);
         if (candidateUnderhang && underhangPeers.has(peer.objectId) && peerCoverage > 0) touchesUnderhangPeer = true;
         if (inUnderhangEnvelope(peer.objectId)) {
+          peerTouched = true;
+          if (ignorePeer?.(peer.objectId)) {
+            guardFired = true;
+            continue;
+          }
           if (!owningPeers.some((owner) => owner.objectId === peer.objectId)) {
             if (owningPeers.length === 0) peerResidual = 0;
             owningPeers.push({ objectId: peer.objectId, coverage: Math.max(peerCoverage, 1) });
@@ -1446,16 +1606,25 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
         // seat) neither hides nor owns a candidate sitting on that plane, even where
         // the two 2D boxes overlap: the overlap is a projection artefact.
         if (candidateOnUpperSlab && peersBelowSlab.has(peer.objectId)) continue;
-        if (depth - peerSurface.depth > tolerance) behindPeer = true; // hidden by the peer in this view
-        else if (
-          Math.abs(depth - peerSurface.depth) <= tolerance &&
-          closerToPeerThanTarget(peer.objectId)
-        ) {
+        const hidesCandidate = depth - peerSurface.depth > tolerance;
+        const ownsCandidate = !hidesCandidate && Math.abs(depth - peerSurface.depth) <= tolerance &&
+          closerToPeerThanTarget(peer.objectId);
+        if (!hidesCandidate && !ownsCandidate) continue;
+        peerTouched = true;
+        // Colour-aware ownership guard: where the peer's 2D box merely overlaps a splat whose colour clearly
+        // belongs to the target, the peer neither hides nor claims it.
+        if (ignorePeer?.(peer.objectId)) {
+          guardFired = true;
+          continue;
+        }
+        if (hidesCandidate) behindPeer = true; // hidden by the peer in this view
+        else {
           if (owningPeers.length === 0) peerResidual = depth - peerSurface.depth;
           owningPeers.push({ objectId: peer.objectId, coverage: peerCoverage });
         }
       }
       if (behindPeer) {
+        hiddenByPeer = true;
         occluded = true; // occlusion by a peer is not evidence either way: abstain
         views.push({ view: state.view, status: "abstain", maskCoverage: 0, depthResidual: targetResidual, depthTolerance: tolerance });
         continue;
@@ -1495,30 +1664,218 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
         depthTolerance: tolerance,
       });
     }
-    if (occluded) abstainedOccluded++;
     // Peer ownership is decided per view and only wins on a strict majority of
     // the votes cast, so one noisy peer view cannot override the other views.
     const votes: CandidateVotes = { opacity: candidate.opacity, views };
     const decision = decideCandidate(votes, options);
     const scored = scoreCandidate(votes, { ...options, peerViews });
-    if (scored.accept) scoredAccepted++;
-    // Shadow counters compare the two rules and are reported whichever one selects.
-    if (scored.accept && (decision.outcome === "background" || decision.outcome === "insufficient")) shadowWouldRescue++;
-    else if (!scored.accept && decision.outcome === "accept") shadowWouldReject++;
-
+    const accepting = options.consensus === "scored" ? scored.accept : decision.outcome === "accept";
+    return { views, occluded, hiddenByPeer, peerTouched, guardFired, decision, scored, accepting };
+  };
+  type Evaluation = ReturnType<typeof evaluate>;
+  const categorize = (e: Evaluation): VoteCategory => {
+    if (e.accepting) return "accepted";
     if (options.consensus === "scored") {
-      if (scored.accept) {
-        accepted.push(candidate.index);
-        acceptedCenters.push(new THREE.Vector3(x, y, z));
-      } else if (views.some((view) => view.status === "peer") && scored.scorePeerMax > 0) rejectedPeer++;
-      else if (decision.penalties > 0) rejectedBackground++;
-      else rejectedInsufficient++;
-    } else if (decision.outcome === "peer") rejectedPeer++;
-    else if (decision.outcome === "background") rejectedBackground++;
-    else if (decision.outcome === "insufficient") rejectedInsufficient++;
-    else {
-      accepted.push(candidate.index);
-      acceptedCenters.push(new THREE.Vector3(x, y, z));
+      if (e.views.some((view) => view.status === "peer") && e.scored.scorePeerMax > 0) return "peer";
+      return e.decision.penalties > 0 ? "background" : "insufficient";
+    }
+    return e.decision.outcome === "accept" ? "accepted" : e.decision.outcome;
+  };
+  // Candidates no view contradicted: never background, never peer-owned or peer-hidden.
+  const isUnclaimed = (e: Evaluation) =>
+    !e.accepting && !e.hiddenByPeer && !e.views.some((view) => view.status === "background" || view.status === "peer");
+  // Unclaimed candidates (hidden behind the visible shell in every view) feed the interior expansion; the
+  // category records which rejection counter each one is currently counted in.
+  const expansionPool: Array<{ candidate: GaussianCandidate; category: Exclude<VoteCategory, "accepted"> }> = [];
+  // Rejected candidates that a peer hid or claimed: the colour-aware guard may return them to the target.
+  const contested: typeof expansionPool = [];
+  const accept = (candidate: GaussianCandidate) => {
+    accepted.push(candidate.index);
+    acceptedCenters.push(new THREE.Vector3(candidate.center.x, candidate.center.y, candidate.center.z));
+  };
+  for (const candidate of scaleEligible) {
+    const e = evaluate(candidate, null);
+    if (e.occluded) abstainedOccluded++;
+    if (e.scored.accept) scoredAccepted++;
+    // Shadow counters compare the two rules and are reported whichever one selects.
+    if (e.scored.accept && (e.decision.outcome === "background" || e.decision.outcome === "insufficient")) shadowWouldRescue++;
+    else if (!e.scored.accept && e.decision.outcome === "accept") shadowWouldReject++;
+    const category = categorize(e);
+    if (category === "accepted") {
+      accept(candidate);
+      continue;
+    }
+    counts[category]++;
+    if (isUnclaimed(e)) expansionPool.push({ candidate, category });
+    else if (e.peerTouched) contested.push({ candidate, category });
+  }
+
+  // ---- colour profiles. The accepted Stage B seeds say what the target looks like; each active peer's Stage A
+  // surface hits say what that peer looks like. Peer hits are raycast points, so each takes the colour of the
+  // nearest splat; a hit whose colour is nearer the target palette than the peer's own median colour landed on the
+  // target (the peer's 2D box overlaps it) and is not allowed to describe the peer.
+  const primitiveRadius = scaleEligible.length > 0 ? median(scaleEligible.map((candidate) => candidate.maxScale)) : 0;
+  const colorByIndex = new Map(scaleEligible.map((candidate) => [candidate.index, candidate.color] as const));
+  // Local support floor: just under the lowest Stage A surface hit. A seat or floor that the padded mask leaked
+  // into the seeds lies below it and must not define the target's colours nor grow the expansion.
+  const supportFloorY = minHitY - EXPANSION_FLOOR_SLACK * primitiveRadius;
+  const seedColors = accepted.flatMap((index, i) => {
+    const color = colorByIndex.get(index);
+    return color && acceptedCenters[i].y >= supportFloorY ? [color] : [];
+  });
+  const targetPalette = quantizePalette(seedColors, MIN_SEED_PALETTE_SHARE);
+  const dominantBins = new Set(targetPalette.map(colorBinKey));
+  const peerPalettes = new Map<string, Rgb[]>();
+  if (targetPalette.length > 0 && peerProbes.length > 0 && primitiveRadius > 0) {
+    const hitColorRadiusSq = (PEER_HIT_COLOR_RADIUS_FACTOR * primitiveRadius) ** 2;
+    for (const [objectId, points] of peerCloud) {
+      const hitColors: Rgb[] = [];
+      for (const point of points) {
+        let nearest: Rgb | null = null;
+        let best = hitColorRadiusSq;
+        for (const probe of peerProbes) {
+          const d = distanceSq3(point, probe);
+          if (d <= best) {
+            best = d;
+            nearest = probe.color;
+          }
+        }
+        if (nearest) hitColors.push(nearest);
+      }
+      if (hitColors.length === 0) continue;
+      const peerMedian: Rgb = [median(hitColors.map((c) => c[0])), median(hitColors.map((c) => c[1])), median(hitColors.map((c) => c[2]))];
+      const own = hitColors.filter((color) => rgbDistance(color, peerMedian) <= paletteDistance(color, targetPalette));
+      if (own.length > 0) peerPalettes.set(objectId, quantizePalette(own));
+    }
+  }
+  const colorFavorsTarget = (color: Rgb | null, objectId: string): boolean => {
+    const palette = peerPalettes.get(objectId);
+    if (!color || !palette) return false;
+    return paletteDistance(color, targetPalette) + PEER_COLOR_MARGIN < paletteDistance(color, palette);
+  };
+
+  // ---- colour-rescue pass: re-judge the candidates a peer hid or claimed with the guard on. A splat the peer's
+  // box merely overlaps, whose colour is clearly the target's, is accepted (or, when its views stay silent,
+  // handed to the interior expansion as unclaimed).
+  let colorRescued = 0;
+  // Unclaimed splats the guard freed from a peer (their views stayed silent): evidence of the target's extent.
+  const colorFreed: GaussianCandidate[] = [];
+  if (peerPalettes.size > 0) {
+    for (const entry of contested) {
+      const e = evaluate(entry.candidate, (objectId) => colorFavorsTarget(entry.candidate.color, objectId));
+      if (!e.guardFired) continue;
+      if (e.accepting) {
+        counts[entry.category]--;
+        accept(entry.candidate);
+        colorRescued++;
+      } else if (isUnclaimed(e)) {
+        expansionPool.push(entry);
+        colorFreed.push(entry.candidate);
+      }
+    }
+  }
+
+  // ---- local 3D interior / back-shell expansion. The three views see a resting object from one hemisphere, so its
+  // underside and back sit behind the visible shell in every view and only ever abstain; when a seed set covers only
+  // part of the object (a neighbour's box stole the rest) the unseeded part needs the same growth. Bounded
+  // breadth-first growth (<= EXPANSION_MAX_HOPS hops of <= EXPANSION_RADIUS_FACTOR primitive radii) from the accepted
+  // seeds into unclaimed candidates. A neighbour is admitted only when it
+  //   - projects inside the target's own 2D mask in at least one view and outside it in none (stops growth onto the
+  //     sofa or back wall),
+  //   - is colour-continuous with the seed its chain started from and nearer the target palette than any active
+  //     peer palette,
+  //   - stays above the local support floor (just under the lowest Stage A surface hit, so a seat or floor that the
+  //     padded mask leaked into the seeds neither grows nor is grown into),
+  //   - stays inside the evidence box: the accepted seeds plus the colour-freed splats, grown by half a primitive
+  //     radius. Unlike a seeds-only box it spans a lobe whose visible shell a neighbour's box had claimed, yet it
+  //     still keeps a wall or sofa back that merely sits behind the object out.
+  let expandedCount = 0;
+  if (options.expandInterior && acceptedCenters.length > 0 && expansionPool.length > 0) {
+    const radius = EXPANSION_RADIUS_FACTOR * primitiveRadius;
+    if (radius > 0 && Number.isFinite(radius)) {
+      const cellKey = (cx: number, cy: number, cz: number) => `${cx},${cy},${cz}`;
+      const cellOf = (value: number) => Math.floor(value / radius);
+      const poolGrid = new Map<string, number[]>();
+      expansionPool.forEach(({ candidate }, i) => {
+        const key = cellKey(cellOf(candidate.center.x), cellOf(candidate.center.y), cellOf(candidate.center.z));
+        const bucket = poolGrid.get(key);
+        if (bucket) bucket.push(i); else poolGrid.set(key, [i]);
+      });
+      // View-independent admission tests, evaluated lazily once per pool member: 0 unknown, 1 pass, 2 fail.
+      const staticVerdict = new Uint8Array(expansionPool.length);
+      const passesStatic = (i: number): boolean => {
+        if (staticVerdict[i] === 0) {
+          const { candidate } = expansionPool[i];
+          // Inside the target's silhouette in at least one view and never clearly outside it in a view that
+          // sees the candidate: a hidden interior splat lies inside every silhouette, a wall or sofa seat just
+          // behind the object leaves at least one of them.
+          const inSilhouette = () => {
+            let inside = false;
+            for (const state of voting) {
+              const projection = projectIntoView(state, candidate.center);
+              if (!projection || projection.outside) continue;
+              const sigma = projectedSigma(state, candidate.covarianceWorld, projection.clip);
+              if (maskCoverage(state.mask, projection.u, projection.v, sigma.u, sigma.v) < 0.25) return false;
+              inside = true;
+            }
+            return inside;
+          };
+          const nearerTarget = () => {
+            if (!candidate.color || targetPalette.length === 0) return true;
+            const targetDistance = paletteDistance(candidate.color, targetPalette);
+            for (const palette of peerPalettes.values()) if (paletteDistance(candidate.color, palette) < targetDistance) return false;
+            return true;
+          };
+          staticVerdict[i] = candidate.center.y >= supportFloorY && evidenceBox.containsPoint(centre.set(candidate.center.x, candidate.center.y, candidate.center.z)) &&
+            nearerTarget() && inSilhouette() ? 1 : 2;
+        }
+        return staticVerdict[i] === 1;
+      };
+      const radiusSq = radius * radius;
+      // acceptedCenters and accepted are pushed together, in the same (pre-sort) order.
+      type Frontier = { x: number; y: number; z: number; anchor: Rgb | null };
+      let frontier: Frontier[] = [];
+      const evidence: THREE.Vector3[] = colorFreed.map((c) => new THREE.Vector3(c.center.x, c.center.y, c.center.z));
+      acceptedCenters.forEach((seed, i) => {
+        const anchor = colorByIndex.get(accepted[i]) ?? null;
+        // A seed below the support floor or whose colour is a rare outlier among the seeds does not grow the object.
+        if (seed.y < supportFloorY) return;
+        if (anchor && dominantBins.size > 0 && !dominantBins.has(colorBinKey(anchor))) return;
+        frontier.push({ x: seed.x, y: seed.y, z: seed.z, anchor });
+        evidence.push(seed);
+      });
+      const evidenceBox = new THREE.Box3().setFromPoints(evidence).expandByScalar(EXPANSION_BOX_SLACK * primitiveRadius);
+      const admittedFlag = new Uint8Array(expansionPool.length);
+      const admitted: number[] = [];
+      for (let hop = 0; hop < EXPANSION_MAX_HOPS && frontier.length > 0; hop++) {
+        const next: Frontier[] = [];
+        for (const source of frontier) {
+          const cx = cellOf(source.x);
+          const cy = cellOf(source.y);
+          const cz = cellOf(source.z);
+          for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) for (let dz = -1; dz <= 1; dz++) {
+            for (const i of poolGrid.get(cellKey(cx + dx, cy + dy, cz + dz)) ?? []) {
+              if (admittedFlag[i]) continue;
+              const { candidate } = expansionPool[i];
+              const { x, y, z } = candidate.center;
+              if ((source.x - x) ** 2 + (source.y - y) ** 2 + (source.z - z) ** 2 > radiusSq) continue;
+              if (candidate.color && source.anchor && rgbDistance(candidate.color, source.anchor) > EXPANSION_COLOR_VETO) continue;
+              if (!passesStatic(i)) continue;
+              admittedFlag[i] = 1;
+              admitted.push(i);
+              next.push({ x, y, z, anchor: source.anchor });
+            }
+          }
+        }
+        frontier = next;
+      }
+      for (const i of admitted) {
+        const { candidate, category } = expansionPool[i];
+        accept(candidate);
+        // Pool members were counted in a rejection bucket; keep the counts a partition of the candidates.
+        counts[category]--;
+      }
+      expandedCount = admitted.length;
     }
   }
 
@@ -1531,8 +1888,8 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
     searchVolume,
     scannedCount,
     candidateCount: candidates.length,
-    rejectedBackgroundCount: rejectedBackground,
-    rejectedPeerCount: rejectedPeer,
+    rejectedBackgroundCount: counts.background,
+    rejectedPeerCount: counts.peer,
     rejectedScaleCount: rejectedScale,
     rejectedFloorCount: rejectedFloor,
     slabScaleExemptCount: slabScaleExempt,
@@ -1540,11 +1897,13 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
     minHitY,
     peerSurfaceHitsRemoved,
     excludedPeerViews,
-    rejectedInsufficientVotesCount: rejectedInsufficient,
+    rejectedInsufficientVotesCount: counts.insufficient,
     abstainedOccludedCount: abstainedOccluded,
     shadowScoredAcceptedCount: scoredAccepted,
     shadowWouldRescueCount: shadowWouldRescue,
     shadowWouldRejectCount: shadowWouldReject,
+    expandedCount,
+    colorRescuedCount: colorRescued,
     depthToleranceByView,
   });
 }

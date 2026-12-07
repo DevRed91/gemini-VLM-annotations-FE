@@ -7,6 +7,7 @@ import { buildLifterViewsFromSelection, buildPeerLifterViewsFromSelection } from
 import type { SelectedMultiViewObject } from "../src/demo/multiViewDetection.ts";
 import type { PresentationCapture } from "../src/demo/presentationCaptures.ts";
 import { obbTopSurfaceCenter } from "../src/utils/obbFit.ts";
+import { decodeRle, encodeRle } from "../src/segmentation/maskAnalysis.ts";
 import { OBB } from "../src/utils/obb.ts";
 
 function selection(): SelectedMultiViewObject {
@@ -15,7 +16,7 @@ function selection(): SelectedMultiViewObject {
     slot,
     capturedAtMs: 1,
     capturedAtIso: new Date(1).toISOString(),
-    snapshot: { id: `snapshot-${slot}`, worldGeneration: 3 },
+    snapshot: { id: `snapshot-${slot}`, worldGeneration: 3, image: { width: 4, height: 4 } },
   })) as unknown as PresentationCapture[];
   return {
     objectId: "main-table",
@@ -39,6 +40,27 @@ function selection(): SelectedMultiViewObject {
     confirmedAtIso: new Date(2).toISOString(),
   };
 }
+
+const centerPixels = Uint8Array.from([
+  0, 0, 0, 0,
+  0, 1, 1, 0,
+  0, 1, 1, 0,
+  0, 0, 0, 0,
+]);
+const centerMask = { width: 4, height: 4, counts: [5, 2, 2, 2, 5] };
+const fullMask = { width: 4, height: 4, counts: [0, 16] };
+
+test("4x4 masks round-trip with row-major, background-first runs and binary bytes", () => {
+  for (const [pixels, mask] of [
+    [centerPixels, centerMask],
+    [Uint8Array.from([1, ...new Array<number>(15).fill(0)]), { width: 4, height: 4, counts: [0, 1, 15] }],
+    [new Uint8Array(16), { width: 4, height: 4, counts: [16] }],
+    [new Uint8Array(16).fill(1), fullMask],
+  ] as const) {
+    assert.deepEqual(encodeRle(4, 4, pixels), mask);
+    assert.deepEqual(decodeRle(mask), pixels);
+  }
+});
 
 describe("multi-view selection to Gaussian lifter mapping", () => {
   test("pairs each frozen snapshot with its box and converts to [ymin, xmin, ymax, xmax]", () => {
@@ -64,6 +86,36 @@ describe("multi-view selection to Gaussian lifter mapping", () => {
     ]);
     assert.deepEqual(peers.map((peer) => peer.snapshot), selected.captures.map((capture) => capture.snapshot));
     assert.deepEqual(buildLifterViewsFromSelection(selected), target);
+  });
+
+  test("decodes target and peer masks aligned to their frozen snapshots", () => {
+    const selected = selection();
+    const peer = selected.peerDetections[0];
+    const withMasks = {
+      ...selected,
+      observations: selected.observations.map((observation) => observation.view === "front" ? { ...observation, mask: centerMask } : observation),
+      peerDetections: [{ ...peer, observations: peer.observations.map((observation) => ({ ...observation, mask: fullMask })) }],
+    };
+    const [front] = buildLifterViewsFromSelection(withMasks);
+    const peers = buildPeerLifterViewsFromSelection(withMasks);
+    assert.deepEqual(front.mask, { width: 4, height: 4, data: centerPixels });
+    assert.deepEqual(peers[0].mask, { width: 4, height: 4, data: new Uint8Array(16).fill(1) });
+    assert.equal(front.snapshot, peers[0].snapshot);
+    assert.equal(front.snapshot, selected.captures[0].snapshot);
+    assert.equal(peers[1].mask, undefined);
+    assert.equal(peers[2].snapshot, selected.captures[2].snapshot);
+  });
+
+  test("rejects either dimension mismatch and preserves target and peer box fallbacks", () => {
+    const selected = selection();
+    const peer = selected.peerDetections[0];
+    const mismatched = {
+      ...selected,
+      observations: selected.observations.map((observation) => ({ ...observation, mask: { width: 2, height: 4, counts: [0, 8] } })),
+      peerDetections: [{ ...peer, observations: peer.observations.map((observation) => ({ ...observation, mask: { width: 4, height: 2, counts: [0, 8] } })) }],
+    };
+    assert.deepEqual(buildLifterViewsFromSelection(mismatched), buildLifterViewsFromSelection(selected));
+    assert.deepEqual(buildPeerLifterViewsFromSelection(mismatched), buildPeerLifterViewsFromSelection(selected));
   });
 
   test("places an annotation anchor on the upper OBB face", () => {

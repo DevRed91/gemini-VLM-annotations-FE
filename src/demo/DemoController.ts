@@ -87,6 +87,8 @@ export interface DemoOptions {
    * three-slot capture UI. Everything else in the demo behaves as normal.
    */
   presentation?: boolean;
+  /** Live demo capture and review UI alongside the engineering HUD. */
+  multiViewReview?: boolean;
   /** Click-to-inference dispatch; the annotation and measurement tools stay active when false. */
   inferenceEnabled?: boolean;
   mode?: InferenceMode;
@@ -298,9 +300,8 @@ export class DemoController {
     });
     this.cleanups.push(() => this.hud.dispose());
 
-    if (options.presentation) {
-      // Engineering HUD hidden only here; normal demo mode never reaches this.
-      this.hud.setVisible(false);
+    if (options.presentation || options.multiViewReview) {
+      if (options.presentation) this.hud.setVisible(false);
       this.presentationPanel = new PresentationPanel({
         capture: (slot) => void this.capturePresentationSlot(slot),
         sendToGemini: () => void this.sendPresentationCapturesToGemini(),
@@ -1098,7 +1099,7 @@ export class DemoController {
         KeyP: () => this.logPose(),
         KeyT: () => this.cycleStages(),
         KeyF: () => this.cycleCaptions(),
-        // Presentation mode only: Shift+1/2/3 assign the current view to Front/Side/Top.
+        // Shift+1/2/3 assign the current view to Front/Side/Top when capture UI is available.
         ...(this.presentationPanel
           ? Object.fromEntries(CAPTURE_SLOTS.map((slot) => [slot.key, () => void this.capturePresentationSlot(slot.id)]))
           : {}),

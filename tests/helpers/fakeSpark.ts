@@ -23,6 +23,8 @@ export interface FakeGaussian {
   opacity?: number;
   scales?: [number, number, number];
   quaternion?: [number, number, number, number];
+  /** DC colour reported through forEachSplat (defaults to black). */
+  color?: [number, number, number];
 }
 
 /** Splats are spheres of `radius`; raycast returns every sphere hit like Spark does. */
@@ -54,6 +56,7 @@ export class SplatMesh extends THREE.Object3D {
       c.set(...g.center);
       s.set(...(g.scales ?? [this.radius, this.radius, this.radius]));
       q.set(...(g.quaternion ?? [0, 0, 0, 1]));
+      col.setRGB(...(g.color ?? [0, 0, 0]));
       cb(i, c, s, q, g.opacity ?? 1, col);
     });
   }

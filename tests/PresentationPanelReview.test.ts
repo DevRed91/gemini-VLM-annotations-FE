@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
 
 import { PresentationPanel, type PresentationModel } from "../src/demo/PresentationPanel.ts";
+import type { PresentationCapture } from "../src/demo/presentationCaptures.ts";
 import type { MultiViewObjectDetection } from "../src/demo/multiViewDetection.ts";
 
 class FakeEl {
@@ -12,6 +13,11 @@ class FakeEl {
   src = "";
   alt = "";
   disabled = false;
+  checked = false;
+  hidden = false;
+  width = 0;
+  height = 0;
+  pixels: Uint8ClampedArray | null = null;
   type = "";
   isConnected = false;
   listeners = new Map<string, Array<() => void>>();
@@ -22,7 +28,14 @@ class FakeEl {
   setAttribute() {}
   removeAttribute() {}
   addEventListener(type: string, fn: () => void) { this.listeners.set(type, [...(this.listeners.get(type) ?? []), fn]); }
-  click() { for (const fn of this.listeners.get("click") ?? []) fn(); }
+  dispatch(type: string) { for (const fn of this.listeners.get(type) ?? []) fn(); }
+  click() { this.dispatch("click"); }
+  getContext() {
+    return {
+      createImageData: (width: number, height: number) => ({ data: new Uint8ClampedArray(width * height * 4) }),
+      putImageData: ({ data }: { data: Uint8ClampedArray }) => { this.pixels = data; },
+    };
+  }
   remove() {}
 }
 
@@ -86,6 +99,42 @@ describe("PresentationPanel review list", () => {
     panel.render(model({ selectedObjectId: "a", reviewOpen: false }));
     panel.render(model({ selectedObjectId: "a" }));
     assert.notEqual(objects(root)[0], selected, "reopening rebuilds");
+  });
+
+  test("review draws aligned masks and toggles the overlays while keeping the boxes visible", () => {
+    const panel = new PresentationPanel({
+      capture() {}, sendToGemini() {}, closeReview() {}, openReview() {}, continueWithSelectedObject() {}, selectObject() {},
+    });
+    const slots = ["front", "side", "top"] as const;
+    const captures = slots.map((slot): PresentationCapture => ({
+      id: slot, slot, capturedAtMs: 0, capturedAtIso: new Date(0).toISOString(),
+      snapshot: { image: { width: 4, height: 4, dataUrl: "data:image/jpeg;base64,AA==" } } as PresentationCapture["snapshot"],
+    }));
+    const objectsWithMasks = [{
+      ...detections[0], label: "Dining table",
+      observations: slots.map((view) => ({
+        view, visible: true, box: { xMin: 0, yMin: 0, xMax: 1, yMax: 1 },
+        mask: { width: 4, height: 4, counts: [5, 2, 2, 2, 5] },
+      })),
+    }];
+    const root = panel.root as unknown as FakeEl;
+    panel.render(model({ captures, detections: objectsWithMasks, selectedObjectId: "a" }));
+    const overlays = descendants(root).filter((node) => node.className === "pres__mask");
+    assert.equal(overlays.length, 3);
+    for (const overlay of overlays) {
+      assert.deepEqual([overlay.width, overlay.height, overlay.hidden], [4, 4, false]);
+      assert.deepEqual([...overlay.pixels!.slice(20, 24)], [46, 232, 106, 120]);
+      assert.equal(overlay.pixels![3], 0, "background stays transparent");
+    }
+    const toggle = descendants(root).find((node) => node.type === "checkbox");
+    assert.ok(toggle?.checked);
+    toggle.checked = false;
+    toggle.dispatch("change");
+    assert.ok(overlays.every((overlay) => overlay.hidden));
+    assert.equal(descendants(root).filter((node) => node.className === "pres__box").length, 3);
+    toggle.checked = true;
+    toggle.dispatch("change");
+    assert.ok(overlays.every((overlay) => !overlay.hidden));
   });
 
   test("placement shows a disabled loading CTA and disables object switching", () => {

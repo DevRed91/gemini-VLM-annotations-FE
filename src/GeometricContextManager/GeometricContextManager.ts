@@ -1,5 +1,6 @@
 import { Box3, Vector3 } from "three";
 import { DBSCAN } from "density-clustering";
+import { trimToSupportLayer, type SupportLayerOptions } from "../utils/supportLayer.ts";
 
 export interface MeasuredObjectCluster {
   readonly label: string;
@@ -34,6 +35,11 @@ export default class GeometricContextManager {
       minPts?: number;
       /** Optional diagnostics sink; never affects clustering or selection. */
       onClusters?: (report: DBSCANClusterReport) => void;
+      /**
+       * Trim a table-like cluster to its horizontal support surface so chained neighbours
+       * (chairs) do not stretch the measurement. Pass false to measure the raw cluster.
+       */
+      supportLayer?: boolean | SupportLayerOptions;
     } = {},
   ): MeasuredObjectCluster | null {
     const eps = options.eps ?? 0.3;
@@ -63,7 +69,13 @@ export default class GeometricContextManager {
     const mainCluster = clusters.reduce((previous, current) =>
       current.length > previous.length ? current : previous,
     );
-    const points = mainCluster.map((index) => rawPoints[index].clone());
+    const clusterPoints = mainCluster.map((index) => rawPoints[index].clone());
+    const points = options.supportLayer === false
+      ? clusterPoints
+      : trimToSupportLayer(
+          clusterPoints,
+          typeof options.supportLayer === "object" ? options.supportLayer : undefined,
+        ).points;
     const box = new Box3().setFromPoints(points);
     const size = box.getSize(new Vector3());
     return {
