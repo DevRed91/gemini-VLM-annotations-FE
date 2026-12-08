@@ -222,6 +222,7 @@ p {
   cursor: pointer;
   transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease, opacity 0.14s ease;
 }
+.spatial-pill-btn[hidden] { display: none; }
 .spatial-pill-btn svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .spatial-pill-btn:hover:not(:disabled) { color: #fff; background: rgba(255, 255, 255, 0.11); }
 .spatial-pill-btn[data-active="true"] { color: #fff; background: #3b82f6; box-shadow: 0 0 12px rgba(59, 130, 246, 0.45); }

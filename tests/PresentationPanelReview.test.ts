@@ -137,6 +137,29 @@ describe("PresentationPanel review list", () => {
     assert.ok(overlays.every((overlay) => !overlay.hidden));
   });
 
+  test("a detection that matches a hand-edited box needs an explicit replace action", () => {
+    let confirmed = 0;
+    const panel = new PresentationPanel({
+      capture() {}, sendToGemini() {}, closeReview() {}, openReview() {}, selectObject() {},
+      continueWithSelectedObject() { confirmed++; },
+    });
+    const root = panel.root as unknown as FakeEl;
+    const button = () => descendants(root).find((node) => node.className === "pres__continue")!;
+
+    panel.render(model({ selectedObjectId: "a" }));
+    assert.equal(button().textContent, "Continue with Selected Object");
+
+    panel.render(model({ selectedObjectId: "a", selectionReplacesManual: true }));
+    assert.equal(button().textContent, "Replace manual box with detection", "the label names the destructive action");
+    assert.ok(descendants(root).some((node) => /corrected by hand/.test(node.textContent)), "explains why nothing was replaced automatically");
+    assert.equal(confirmed, 0, "rendering alone never confirms a replacement");
+    button().click();
+    assert.equal(confirmed, 1);
+
+    panel.render(model({ selectedObjectId: "a", selectionReplacesManual: true, selectionConfirmed: true }));
+    assert.equal(button().textContent, "Selection confirmed");
+  });
+
   test("placement shows a disabled loading CTA and disables object switching", () => {
     const panel = new PresentationPanel({
       capture() {}, sendToGemini() {}, closeReview() {}, openReview() {}, continueWithSelectedObject() {}, selectObject() {},

@@ -9,6 +9,10 @@ export interface ClusterLiftOptions {
   margin?: number;
   /** Inclusive minimum opacity, applied only after geometric candidacy. */
   minOpacity?: number;
+  /** When set, return only splats whose centres are outside this world-space OBB. */
+  excludeObb?: OBB;
+  /** Include accepted world-space centres, aligned with `indices`. */
+  includePositions?: boolean;
 }
 
 export interface ClusterLiftDiagnostics {
@@ -25,6 +29,8 @@ export interface ClusterLiftDiagnostics {
 export interface ClusterLiftResult {
   /** Ascending, unique indices into the non-LOD splat's underlying storage. */
   indices: Uint32Array;
+  /** Accepted world-space centres, aligned with indices when requested. */
+  positions: Float32Array | null;
   diagnostics: ClusterLiftDiagnostics;
 }
 
@@ -45,6 +51,7 @@ function validateInputs(splat: SplatMesh, obb: OBB, options: ClusterLiftOptions)
   }
 
   validateObb(obb);
+  if (options.excludeObb) validateObb(options.excludeObb);
 
   const numSplats = splat.numSplats;
   if (!Number.isSafeInteger(numSplats) || numSplats < 0) {
@@ -80,13 +87,17 @@ export async function liftCluster(
   if (!splatToObb.elements.every(Number.isFinite)) {
     throw new RangeError("OBB and splat transforms must produce a finite mapping");
   }
+  const worldToExcludedObb = options.excludeObb ? options.excludeObb.getWorldMatrix().invert() : null;
 
   const half = obb.halfExtents;
   const hx = half.x + margin;
   const hy = half.y + margin;
   const hz = half.z + margin;
   const local = new THREE.Vector3();
+  const world = new THREE.Vector3();
+  const excludedLocal = new THREE.Vector3();
   const accepted: number[] = [];
+  const acceptedPositions: number[] = [];
   const seen = new Uint8Array(numSplats);
   const diagnostics: ClusterLiftDiagnostics = {
     numSplats,
@@ -115,6 +126,17 @@ export async function liftCluster(
       return;
     }
 
+    if (worldToExcludedObb) {
+      world.copy(local).applyMatrix4(splat.matrixWorld);
+      excludedLocal.copy(world).applyMatrix4(worldToExcludedObb);
+      const excludedHalf = options.excludeObb!.halfExtents;
+      if (
+        Math.abs(excludedLocal.x) <= excludedHalf.x &&
+        Math.abs(excludedLocal.y) <= excludedHalf.y &&
+        Math.abs(excludedLocal.z) <= excludedHalf.z
+      ) return;
+    }
+
     local.applyMatrix4(splatToObb);
     if (!Number.isFinite(local.x) || !Number.isFinite(local.y) || !Number.isFinite(local.z)) {
       diagnostics.invalid++;
@@ -139,11 +161,24 @@ export async function liftCluster(
     }
     seen[index] = 1;
     accepted.push(index);
+    if (options.includePositions) {
+      world.copy(center).applyMatrix4(splat.matrixWorld);
+      acceptedPositions.push(world.x, world.y, world.z);
+    }
   });
   diagnostics.scanDurationMs = performance.now() - scanStart;
 
-  accepted.sort((a, b) => a - b);
-  const indices = Uint32Array.from(accepted);
+  const order = accepted.map((_, i) => i).sort((a, b) => accepted[a] - accepted[b]);
+  const indices = new Uint32Array(order.length);
+  const positions = options.includePositions ? new Float32Array(order.length * 3) : null;
+  order.forEach((from, to) => {
+    indices[to] = accepted[from];
+    if (positions) {
+      positions[to * 3] = acceptedPositions[from * 3];
+      positions[to * 3 + 1] = acceptedPositions[from * 3 + 1];
+      positions[to * 3 + 2] = acceptedPositions[from * 3 + 2];
+    }
+  });
   diagnostics.accepted = indices.length;
-  return { indices, diagnostics };
+  return { indices, positions, diagnostics };
 }

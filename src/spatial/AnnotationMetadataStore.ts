@@ -50,6 +50,10 @@ export interface SceneAnnotationRecord {
     readonly obb?: OBBJson;
   };
   readonly dimensions?: AnnotationDimensionsJson;
+  /** True once the user has hand-edited the box; a later detection must not silently replace it. */
+  readonly manualBox?: boolean;
+  /** Detection identity the annotation came from, so a rerun can recognise its manual edit. */
+  readonly sourceObjectId?: string;
 }
 
 interface PersistedSceneAnnotations {
@@ -165,6 +169,10 @@ function normalizeRecord(input: unknown): SceneAnnotationRecord {
       ...(geometryRaw.kind === "cluster" ? { obb: obb(geometryRaw.obb, "geometry.obb") } : {}),
     }),
     ...(raw.dimensions === undefined ? {} : { dimensions: dimensions(raw.dimensions) }),
+    ...(raw.manualBox === true ? { manualBox: true } : {}),
+    ...(typeof raw.sourceObjectId === "string" && raw.sourceObjectId.trim()
+      ? { sourceObjectId: raw.sourceObjectId.trim() }
+      : {}),
   });
 }
 
@@ -177,6 +185,8 @@ export function createSceneAnnotationRecord(input: {
   readonly position: { readonly x: number; readonly y: number; readonly z: number };
   readonly worldObb?: OBBLike | null;
   readonly dimensions?: AnnotationDimensionsJson | null;
+  readonly manualBox?: boolean;
+  readonly sourceObjectId?: string;
 }): SceneAnnotationRecord {
   const kind = input.worldObb ? "cluster" : "point";
   return normalizeRecord({
@@ -191,6 +201,8 @@ export function createSceneAnnotationRecord(input: {
       ...(kind === "cluster" ? { obb: input.worldObb } : {}),
     },
     ...(input.dimensions ? { dimensions: input.dimensions } : {}),
+    ...(input.manualBox ? { manualBox: true } : {}),
+    ...(input.sourceObjectId ? { sourceObjectId: input.sourceObjectId } : {}),
   });
 }
 

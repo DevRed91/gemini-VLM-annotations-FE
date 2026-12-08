@@ -313,6 +313,16 @@ export class GaussianMaskManager {
     return this.memberships.get(label)?.indices.slice() ?? new Uint32Array(0);
   }
 
+  /** All committed labels claiming this storage index, including hidden overlaps. */
+  getClaimingLabels(id: number): number[] {
+    if (!Number.isSafeInteger(id) || id < 0 || id >= this.numSplats) {
+      throw new RangeError("storage index is out of range");
+    }
+    return [...this.memberships.entries()]
+      .filter(([, membership]) => membership.lookup.has(id))
+      .map(([label]) => label);
+  }
+
   getLabelAt(id: number): number {
     if (!Number.isSafeInteger(id) || id < 0 || id >= this.numSplats) {
       throw new RangeError("storage index is out of range");
@@ -427,6 +437,35 @@ export class GaussianMaskManager {
         indices: next.indices,
         lookup: next.lookup,
         updateOrder: ++this.updateSequence,
+      });
+    } else {
+      this.memberships.delete(label);
+    }
+    const changedBytes = this.recomputeAffected(affected);
+    return this.finishUpdate(rewriteStart, changedBytes, {
+      validIds: next.indices.length,
+      duplicateIds: next.duplicateIds,
+      invalidIds: next.invalidIds,
+    });
+  }
+
+  /** Replace membership without changing this label's overlap priority. */
+  replaceLabelPreservingOwnership(label: number, ids: ArrayLike<number>): GaussianMaskUpdate {
+    this.assertActive();
+    validateLabel(label);
+    const rewriteStart = performance.now();
+    const next = this.validateIds(ids);
+    const previous = this.memberships.get(label);
+    const affected = new Set<number>(previous?.indices);
+    for (const id of next.indices) affected.add(id);
+
+    if (next.indices.length > 0) {
+      this.memberships.set(label, {
+        indices: next.indices,
+        lookup: next.lookup,
+        // A normal replace is a new claim and wins overlaps. This guarded path
+        // changes membership while keeping the existing peer ordering intact.
+        updateOrder: previous?.updateOrder ?? ++this.updateSequence,
       });
     } else {
       this.memberships.delete(label);

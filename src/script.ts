@@ -60,11 +60,14 @@ import type { DetectionRecorder } from "./diagnostics/AnnotationDiagnostics";
 import type { SampleCellProbe } from "./diagnostics/records";
 import type { NormalizedBox } from "./diagnostics/types";
 import { GaussianObjectHighlighter } from "./utils/gaussianObjectHighlighter";
+import { liftCluster } from "./utils/clusterLifter";
 import { defaultGaussianMaskColor } from "./utils/gaussianMaskManager";
 import { isNonLodSplat } from "./utils/gaussianIndexSupport";
 import { dispatchGeminiInference, isDemoInferenceSuppressed } from "./utils/inferenceSuppression";
 import type { SelectedMultiViewObject } from "./demo/multiViewDetection.ts";
 import { FloatingObjectPill, type TransformGizmoMode } from "./viewer/FloatingObjectPill.ts";
+import { BoxEditSession, type BoxEditCaptureView, type BoxEditResult } from "./viewer/BoxEditSession.ts";
+import { collectSelectionCenters, type SelectionCenters } from "./utils/boxEdit.ts";
 
 const API_BASE_URL =
   (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/+$/, "") ||
@@ -142,6 +145,13 @@ interface ViewerAnnotation {
   transformDirty?: boolean;
   sourceObjectId?: string;
   helperBaseColor?: THREE.Color;
+  label?: string;
+  description?: string;
+  metadata?: AnnotationMetadata;
+  /** The box was hand-edited; a later detection must not replace it silently. */
+  manualBox?: boolean;
+  cardElement?: HTMLElement;
+  dimensionsElement?: HTMLElement;
   worldGeneration: number;
 }
 
@@ -173,6 +183,14 @@ export class SplatViewer {
   private selectedTransformAnnotation: ViewerAnnotation | null = null;
   private worldGeneration = 0;
   private annotationSequence = 0;
+  private boxEditSession: BoxEditSession | null = null;
+  private boxEditAnnotation: ViewerAnnotation | null = null;
+  private boxEditApplying = false;
+  /**
+   * Saved Front/Side/Top captures the draft box is projected into while editing.
+   * Installed by the demo harness; null means the edit panel has no preview strip.
+   */
+  public boxEditCaptureSource: (() => readonly BoxEditCaptureView[]) | null = null;
   /**
    * Per-world semantic inventory (Phase 0, registry integration). Created with
    * each successful `loadWorld`, dropped with the world's resources; see
@@ -333,6 +351,7 @@ export class SplatViewer {
 
       if (!this.activeTransformAnnotation) this.updateMobileControls(deltaTime, MOVE_SPEED);
       this.updateAnnotationLabels();
+      this.boxEditSession?.update();
       this.renderer.render(this.scene, this.camera);
     });
   }
@@ -340,7 +359,7 @@ export class SplatViewer {
   private setupClickInteraction() {
     this.renderer.domElement.addEventListener("click", (e) => {
       // Only trigger if a specific tool is active (optional)
-      if (!this.isSelecting) return;
+      if (!this.isSelecting || this.boxEditSession) return;
 
       const rect = this.renderer.domElement.getBoundingClientRect();
       const x = (e.clientX - rect.left) / rect.width;
@@ -532,6 +551,7 @@ export class SplatViewer {
     annotation: ViewerAnnotation,
     options: { removeMetadata?: boolean } = {},
   ): void {
+    if (this.boxEditAnnotation === annotation) this.endBoxEdit(annotation, { reopen: false });
     this.stopAnnotationTransform(annotation);
     if (this.selectedTransformAnnotation === annotation) this.selectedTransformAnnotation = null;
     const removeMetadata = options.removeMetadata ?? true;
@@ -571,6 +591,7 @@ export class SplatViewer {
   }
 
   private clearWorldResources(): void {
+    if (this.boxEditAnnotation) this.endBoxEdit(this.boxEditAnnotation, { reopen: false });
     this.clearChatSelection();
     // Dev diagnostics: worlds never share records or visualization objects.
     this.annotationDiagnostics?.clear();
@@ -763,7 +784,10 @@ export class SplatViewer {
   public async annotateMultiViewObject(
     selected: SelectedMultiViewObject,
     isCurrent: () => boolean = () => true,
+    options: { replaceManual?: boolean } = {},
   ): Promise<ViewerAnnotation | null> {
+    // A hand-corrected box is only ever replaced by an explicit request.
+    if (this.findManualAnnotation(selected.objectId, selected.label) && !options.replaceManual) return null;
     const splat = this.currentSplat;
     const generation = this.worldGeneration;
     const current = () => isCurrent() && generation === this.worldGeneration && splat !== null &&
@@ -837,13 +861,28 @@ export class SplatViewer {
 
     // Replace the previous annotation for this Gemini identity without clearing
     // the label just written by selectIndices under the same stable key.
-    const duplicates = this.annotations.filter((entry) => entry !== annotation && entry.sourceObjectId === selected.objectId);
+    const duplicates = this.annotations.filter((entry) => entry !== annotation && (
+      entry.sourceObjectId === selected.objectId ||
+      (options.replaceManual && this.matchesManualAnnotation(entry, selected.objectId, selected.label))
+    ));
     for (const duplicate of duplicates) {
       const index = this.annotations.indexOf(duplicate);
       if (index >= 0) this.annotations.splice(index, 1);
       this.removeAnnotationVisual(duplicate);
     }
     return annotation;
+  }
+
+  /** The hand-edited annotation a detection would collide with: same detection identity, or same label. */
+  public findManualAnnotation(objectId: string, label: string): ViewerAnnotation | null {
+    return this.annotations.find((entry) => this.matchesManualAnnotation(entry, objectId, label)) ?? null;
+  }
+
+  private matchesManualAnnotation(entry: ViewerAnnotation, objectId: string, label: string): boolean {
+    if (!entry.manualBox || entry.worldGeneration !== this.worldGeneration) return false;
+    if (entry.sourceObjectId === objectId) return true;
+    const normalize = (value: string | undefined) => (value ?? "").trim().toLowerCase();
+    return normalize(entry.label) !== "" && normalize(entry.label) === normalize(label);
   }
 
   private async highlightMultiViewSelection(
@@ -918,6 +957,7 @@ export class SplatViewer {
       sourceObjectId?: string;
       suppressHighlight?: boolean;
       persistMetadata?: boolean;
+      manualBox?: boolean;
     } = {},
   ): ViewerAnnotation {
     const container = document.createElement("div");
@@ -935,14 +975,12 @@ export class SplatViewer {
     const title = document.createElement("h3");
     title.textContent = label;
     card.appendChild(title);
+    let dimensionsElement: HTMLElement | undefined;
     if (options.dimensions) {
       const dimensions = document.createElement("h2");
-      dimensions.textContent = [
-        options.dimensions.width,
-        options.dimensions.height,
-        options.dimensions.depth,
-      ].map((value) => `${value.toFixed(2)}m`).join(" × ");
+      dimensions.textContent = SplatViewer.formatDimensions(options.dimensions);
       card.appendChild(dimensions);
+      dimensionsElement = dimensions;
     }
     if (options.description) {
       const description = document.createElement("p");
@@ -953,15 +991,21 @@ export class SplatViewer {
       options.selectionOwner && options.transformObjectId && options.initialObb &&
       options.liftedIndices && options.liftedIndices.length > 0,
     );
-    const transformDimensions = options.dimensions ?? (options.initialObb ? {
-      width: options.initialObb.size.x,
-      height: options.initialObb.size.y,
-      depth: options.initialObb.size.z,
-    } : undefined);
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
     closeBtn.className = "close-btn";
     closeBtn.textContent = "Close";
+    const editableBox = Boolean(options.worldObb && options.localObb);
+    let cardEditBtn: HTMLButtonElement | undefined;
+    if (editableBox && !canMove) {
+      // No move toolbar for this annotation (for example after a reload): keep box editing reachable from the card.
+      cardEditBtn = document.createElement("button");
+      cardEditBtn.type = "button";
+      cardEditBtn.className = "close-btn";
+      cardEditBtn.style.marginRight = "6px";
+      cardEditBtn.textContent = "Edit box";
+      card.appendChild(cardEditBtn);
+    }
     card.appendChild(closeBtn);
 
     container.append(pin, labelButton, card);
@@ -991,12 +1035,23 @@ export class SplatViewer {
         currentObb: new OBB(options.initialObb!),
       } : {}),
       sourceObjectId: options.sourceObjectId,
+      label,
+      description: options.description ?? options.metadata?.description,
+      metadata: options.metadata,
+      manualBox: options.manualBox === true ? true : undefined,
+      cardElement: card,
+      dimensionsElement,
       worldGeneration: this.worldGeneration,
     };
+    cardEditBtn?.addEventListener("click", (event) => {
+      event.stopPropagation();
+      this.beginBoxEdit(annotation);
+    });
     if (canMove) {
       annotation.pill = new FloatingObjectPill(document.body, {
         onModeChange: (mode) => this.setAnnotationTransformMode(annotation, mode),
         onReset: () => this.resetAnnotationTransform(annotation),
+        ...(editableBox ? { onEditBox: () => this.beginBoxEdit(annotation) } : {}),
         onClose: () => {
           annotation.pill?.hide();
           if (this.selectedTransformAnnotation === annotation) this.selectedTransformAnnotation = null;
@@ -1020,11 +1075,7 @@ export class SplatViewer {
           this.activeTransformAnnotation.pill?.hide();
         }
         this.selectedTransformAnnotation = annotation;
-        pill.show({
-          label,
-          dimensionsMeters: [transformDimensions!.width, transformDimensions!.height, transformDimensions!.depth],
-          description: options.description,
-        }, { mode: "translate", dirty: annotation.transformDirty });
+        this.showAnnotationPill(annotation);
         this.setAnnotationTransformMode(annotation, "translate");
         return;
       }
@@ -1104,6 +1155,231 @@ export class SplatViewer {
     }
     this.chatController?.inventoryChanged();
     return annotation;
+  }
+
+  private static formatDimensions(dimensions: DimensionSet): string {
+    return [dimensions.width, dimensions.height, dimensions.depth].map((value) => `${value.toFixed(2)}m`).join(" × ");
+  }
+
+  private showAnnotationPill(annotation: ViewerAnnotation): void {
+    const pill = annotation.pill;
+    const obb = annotation.worldObb ?? annotation.currentObb ?? annotation.initialObb;
+    if (!pill || !obb) return;
+    pill.show({
+      label: annotation.label ?? "",
+      dimensionsMeters: [obb.size.x, obb.size.y, obb.size.z],
+      description: annotation.description,
+    }, { mode: "translate", dirty: annotation.transformDirty });
+  }
+
+  /**
+   * Manual box editing. Starts a draft session at the annotation's original pose;
+   * nothing on the annotation changes until Apply, so Cancel restores the previous
+   * bounds by discarding the draft. An object that has been moved or rotated is
+   * gated behind Reset pose inside the session.
+   */
+  public beginBoxEdit(annotation: ViewerAnnotation): boolean {
+    const splat = this.currentSplat;
+    const obb = annotation.worldObb;
+    if (!splat || !obb || annotation.worldGeneration !== this.worldGeneration || !this.annotations.includes(annotation)) return false;
+    if (this.boxEditSession) this.endBoxEdit(this.boxEditAnnotation!, { reopen: false });
+
+    this.stopAnnotationTransform(annotation);
+    annotation.pill?.hide();
+    if (this.selectedTransformAnnotation === annotation) this.selectedTransformAnnotation = null;
+    if (annotation.cardElement) annotation.cardElement.style.display = "none";
+    // The draft replaces the stored wireframe while editing.
+    if (annotation.helper) annotation.helper.visible = false;
+
+    let selection: SelectionCenters | null = null;
+    const owner = annotation.selectionOwner;
+    const objectId = annotation.transformObjectId;
+    const liveSelection = owner && objectId && isNonLodSplat(splat)
+      ? owner.getIndexSelection(objectId)?.selectedIds ?? null
+      : null;
+    if (liveSelection?.length) {
+      try {
+        const centers = collectSelectionCenters(splat, liveSelection);
+        if (centers.indices.length === liveSelection.length) selection = centers;
+        else console.warn("[box-edit] The live selection does not resolve to every storage centre; editing the box only.");
+      } catch (error) {
+        console.warn("[box-edit] Could not read the selected splats; editing the box only.", error);
+      }
+    }
+
+    let capturedControls: { pointer: boolean; movement: boolean } | null = null;
+    const setControlsLocked = (locked: boolean) => {
+      if (locked) {
+        capturedControls ??= {
+          pointer: this.controls.pointerControls.enable,
+          movement: this.controls.fpsMovement.enable,
+        };
+        this.controls.pointerControls.enable = false;
+        this.controls.fpsMovement.enable = false;
+      } else if (capturedControls) {
+        this.controls.pointerControls.enable = capturedControls.pointer;
+        this.controls.fpsMovement.enable = capturedControls.movement;
+        capturedControls = null;
+      }
+    };
+
+    let captures: readonly BoxEditCaptureView[] = [];
+    try {
+      captures = this.boxEditCaptureSource?.() ?? [];
+    } catch (error) {
+      console.warn("[box-edit] Capture previews are unavailable.", error);
+    }
+
+    const session = new BoxEditSession({
+      scene: this.scene,
+      camera: this.camera,
+      domElement: this.renderer.domElement,
+      label: annotation.label ?? "Object",
+      obb: new OBB(obb),
+      color: annotation.helperBaseColor ?? SplatViewer.CHAT_SELECTED_COLOR,
+      captures,
+      selection,
+      ...(selection && owner && objectId && liveSelection ? {
+        scanCandidates: async (draft: OBB, start: OBB) => {
+          const lifted = await liftCluster(splat, draft, {
+            margin: 0,
+            minOpacity: 0.05,
+            excludeObb: start,
+            includePositions: true,
+          });
+          if (!lifted.positions) throw new Error("Candidate centres were not returned by the scan.");
+          const currentIds = new Set<number>(liveSelection);
+          const label = owner.getLabelForObject(objectId);
+          const indices: number[] = [];
+          const positions: number[] = [];
+          for (let i = 0; i < lifted.indices.length; i++) {
+            const id = lifted.indices[i];
+            if (currentIds.has(id)) continue;
+            if (owner.mask.getClaimingLabels(id).some((claim) => claim !== label)) continue;
+            indices.push(id);
+            positions.push(lifted.positions[i * 3], lifted.positions[i * 3 + 1], lifted.positions[i * 3 + 2]);
+          }
+          return { indices: Uint32Array.from(indices), positions: Float32Array.from(positions) };
+        },
+      } : {}),
+      poseBlocked: Boolean(annotation.transformDirty),
+      setControlsLocked,
+      onResetPose: () => {
+        this.resetAnnotationTransform(annotation);
+        return annotation.worldObb ? new OBB(annotation.worldObb) : null;
+      },
+      onApply: (result) => void this.applyBoxEdit(annotation, result),
+      onCancel: () => this.endBoxEdit(annotation, { reopen: true }),
+    });
+    this.boxEditSession = session;
+    this.boxEditAnnotation = annotation;
+    return true;
+  }
+
+  private endBoxEdit(annotation: ViewerAnnotation, options: { reopen: boolean }): void {
+    const session = this.boxEditSession;
+    this.boxEditSession = null;
+    this.boxEditAnnotation = null;
+    this.boxEditApplying = false;
+    session?.dispose();
+    this.updateChatSelectionVisuals();
+    if (!options.reopen || !this.annotations.includes(annotation) || annotation.worldGeneration !== this.worldGeneration) return;
+    if (annotation.pill) {
+      this.selectedTransformAnnotation = annotation;
+      this.showAnnotationPill(annotation);
+      this.setAnnotationTransformMode(annotation, "translate");
+    } else if (annotation.cardElement) {
+      annotation.cardElement.style.display = "block";
+    }
+  }
+
+  private async applyBoxEdit(annotation: ViewerAnnotation, result: BoxEditResult): Promise<void> {
+    const session = this.boxEditSession;
+    const splat = this.currentSplat;
+    if (!session || this.boxEditAnnotation !== annotation || !splat || this.boxEditApplying) return;
+    const generation = this.worldGeneration;
+    const stale = () => this.boxEditSession !== session || generation !== this.worldGeneration || this.currentSplat !== splat;
+    this.boxEditApplying = true;
+    session.setApplying(true);
+    try {
+      if (result.selectedIndices && result.expectedIndices && annotation.selectionOwner && annotation.transformObjectId) {
+        const update = await annotation.selectionOwner.updateIndicesPreservingOwnership(
+          annotation.transformObjectId,
+          result.selectedIndices,
+          result.expectedIndices,
+          result.addedIndices,
+          () => !stale(),
+        );
+        if (stale()) return;
+        if (!update) {
+          session.setError("The edit session closed before the membership update could commit. Reopen it and preview again.");
+          return;
+        }
+        if (update.status === "peer-claimed") {
+          const count = update.conflictingIds.length;
+          session.setError(`${count} proposed ${count === 1 ? "splat was" : "splats were"} claimed by another annotation after preview. Refresh preview before applying.`);
+          return;
+        }
+        if (update.status === "stale-selection") {
+          session.setError("This selection changed while the editor was open. Cancel and reopen the box editor before applying.");
+          return;
+        }
+        annotation.liftedIndices = update.selectedIds.slice();
+      }
+      if (stale()) return;
+
+      const obb = new OBB(result.obb);
+      // The corrected box becomes the object's new original pose.
+      annotation.initialObb = new OBB(obb);
+      annotation.currentObb = new OBB(obb);
+      annotation.initialPivotMatrixInverse = undefined;
+      annotation.transformDirty = false;
+      annotation.pill?.setDirty(false);
+      this.syncAnnotationObb(annotation, obb, splat);
+      this.rebuildAnnotationHelper(annotation, splat);
+      annotation.manualBox = true;
+
+      const dimensions = { width: obb.size.x, height: obb.size.y, depth: obb.size.z };
+      if (annotation.dimensionsElement) {
+        annotation.dimensionsElement.textContent = SplatViewer.formatDimensions(dimensions);
+      } else if (annotation.cardElement) {
+        const heading = document.createElement("h2");
+        heading.textContent = SplatViewer.formatDimensions(dimensions);
+        annotation.cardElement.querySelector("h3")?.after(heading);
+        annotation.dimensionsElement = heading;
+      }
+      // Spatial Search and the saved record are updated together with the wireframe and pin.
+      this.updateSpatialObjectForAnnotation(annotation);
+      this.persistAnnotationMetadata(annotation, annotation.label ?? "Object", annotation.description, annotation.metadata, dimensions);
+      this.chatController?.inventoryChanged();
+      this.endBoxEdit(annotation, { reopen: true });
+    } catch (error) {
+      console.error("[box-edit] Applying the box edit failed:", error);
+      if (!stale()) {
+        const detail = error instanceof Error ? error.message : String(error);
+        session.setError(`Could not apply this edit: ${detail}`);
+      }
+    } finally {
+      this.boxEditApplying = false;
+      if (!stale()) session.setApplying(false);
+    }
+  }
+
+  /** Rebuild the stored wireframe for the annotation's current (possibly resized) box. */
+  private rebuildAnnotationHelper(annotation: ViewerAnnotation, splat: SplatMesh): void {
+    const helper = annotation.helper;
+    const obb = annotation.worldObb;
+    if (!helper || !obb) return;
+    const local = obbWorldToLocal(obb, splat);
+    const box = new THREE.BoxGeometry(local.size.x, local.size.y, local.size.z);
+    const edges = new THREE.EdgesGeometry(box);
+    box.dispose();
+    const wide = new LineSegmentsGeometry().fromEdgesGeometry(edges);
+    edges.dispose();
+    helper.geometry.dispose();
+    helper.geometry = wide;
+    helper.position.copy(local.position);
+    helper.quaternion.copy(local.quaternion);
   }
 
   private attachAnnotationTransform(annotation: ViewerAnnotation): void {
@@ -1346,6 +1622,8 @@ export class SplatViewer {
         dimensions: record.dimensions,
         worldObb,
         localObb,
+        manualBox: record.manualBox,
+        sourceObjectId: record.sourceObjectId,
         persistMetadata: false,
       });
     } catch (error) {
@@ -1370,6 +1648,8 @@ export class SplatViewer {
         position: annotation.position,
         worldObb: annotation.worldObb,
         dimensions: annotationDimensions,
+        manualBox: annotation.manualBox,
+        sourceObjectId: annotation.sourceObjectId,
       }));
     } catch (error) {
       console.error(`[annotation-metadata] Failed to save ${annotation.apartmentId}:`, error);
@@ -1580,13 +1860,37 @@ export class SplatViewer {
 
   /** Capture a new immutable view frame for snapshot-based consumers. */
   public captureViewSnapshot(): ViewSnapshot {
-    return captureViewSnapshot(
-      this.renderer,
-      this.scene,
-      this.camera,
-      this.currentSplat,
-      this.worldGeneration,
-    );
+    // Annotation wireframes, move gizmos and the box-edit draft are authoring
+    // aids; they must never appear in an image captured for detection.
+    const restore = this.hideAnnotationOverlays();
+    try {
+      return captureViewSnapshot(
+        this.renderer,
+        this.scene,
+        this.camera,
+        this.currentSplat,
+        this.worldGeneration,
+      );
+    } finally {
+      restore();
+    }
+  }
+
+  private hideAnnotationOverlays(): () => void {
+    const hidden: { object: THREE.Object3D; visible: boolean }[] = [];
+    const hide = (object: THREE.Object3D | undefined) => {
+      if (!object) return;
+      hidden.push({ object, visible: object.visible });
+      object.visible = false;
+    };
+    for (const annotation of this.annotations) {
+      hide(annotation.helper);
+      hide(annotation.transformHelper);
+    }
+    hide(this.boxEditSession?.group);
+    return () => {
+      for (const entry of hidden) entry.object.visible = entry.visible;
+    };
   }
 
   private liveWorldState(): LiveWorldState {
@@ -1798,6 +2102,12 @@ if (import.meta.env.DEV) {
       if (annotation) await viewer.removeAnnotation(annotation);
     },
     async load(url: string) { return viewer.loadWorld(url); },
+    /** DEV: open manual box editing for an annotation ID (for example "annotation-1"). */
+    editBox(annotationId: string) {
+      const annotation = (viewer as any).annotations.find((item: ViewerAnnotation) => item.apartmentId === annotationId);
+      return annotation ? viewer.beginBoxEdit(annotation) : false;
+    },
+    get boxEditSession() { return (viewer as any).boxEditSession; },
   };
 }
 

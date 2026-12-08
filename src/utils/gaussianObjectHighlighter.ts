@@ -73,6 +73,11 @@ export interface DirectIndexSelectionSnapshot {
   selectedIds: Uint32Array;
 }
 
+export type GuardedIndexUpdateResult =
+  | { status: "committed"; selectedIds: Uint32Array; mask: GaussianMaskUpdate }
+  | { status: "stale-selection"; selectedIds: Uint32Array }
+  | { status: "peer-claimed"; selectedIds: Uint32Array; conflictingIds: Uint32Array };
+
 interface StoredIndexSelection {
   objectId: string;
   selectedIds: Uint32Array;
@@ -260,6 +265,72 @@ export class GaussianObjectHighlighter {
     });
   }
 
+  /**
+   * Commit a reviewed exact membership while retaining this label's existing
+   * overlap priority. Newly added indices must still have no peer claims when
+   * the queued commit runs. `isCurrent` lets a UI draft cancel queued work.
+   */
+  updateIndicesPreservingOwnership(
+    objectId: string,
+    indices: Uint32Array,
+    expectedCurrentIds: Uint32Array,
+    addedIds: Uint32Array,
+    isCurrent: () => boolean = () => true,
+  ): Promise<GuardedIndexUpdateResult | null> {
+    if (this.disposed) return Promise.resolve(null);
+    const label = this.labelByObjectId.get(objectId);
+    const existing = label === undefined ? undefined : this.indexSelections.get(label);
+    if (label === undefined || !existing) {
+      return Promise.resolve({ status: "stale-selection", selectedIds: new Uint32Array(0) });
+    }
+    const numSplats = this.mask.numSplats;
+    const normalize = (source: Uint32Array, name: string) => {
+      const unique = new Set<number>();
+      for (const id of source) {
+        if (!Number.isSafeInteger(id) || id < 0 || id >= numSplats) {
+          throw new RangeError(`${name} contains an invalid storage index`);
+        }
+        unique.add(id);
+      }
+      return Uint32Array.from(unique).sort();
+    };
+    const nextIds = normalize(indices, "indices");
+    const expectedIds = normalize(expectedCurrentIds, "expectedCurrentIds");
+    const additions = normalize(addedIds, "addedIds");
+    const nextSet = new Set<number>(nextIds);
+    if (additions.some((id) => !nextSet.has(id))) {
+      throw new RangeError("addedIds must be included in the resulting membership");
+    }
+
+    const requestGeneration = existing.requestGeneration;
+    const worldGeneration = this.worldGeneration;
+    return this.enqueue(() => {
+      if (!isCurrent() || !this.isIndexRequestCurrent(label, requestGeneration, worldGeneration)) return null;
+      const current = this.indexSelections.get(label);
+      if (!current || !equalIndices(current.selectedIds, expectedIds)) {
+        return { status: "stale-selection", selectedIds: current?.selectedIds.slice() ?? new Uint32Array(0) };
+      }
+
+      const conflicts = additions.filter((id) => this.mask.getClaimingLabels(id).some((claim) => claim !== label));
+      if (conflicts.length > 0) {
+        return { status: "peer-claimed", selectedIds: current.selectedIds.slice(), conflictingIds: Uint32Array.from(conflicts) };
+      }
+
+      const mask = this.mask.replaceLabelPreservingOwnership(label, nextIds);
+      if (nextIds.length > 0) {
+        this.indexSelections.set(label, {
+          objectId,
+          selectedIds: nextIds,
+          requestGeneration: current.requestGeneration,
+        });
+      } else {
+        this.mask.clearLabelTransform(label);
+        this.indexSelections.delete(label);
+      }
+      return { status: "committed", selectedIds: nextIds.slice(), mask };
+    });
+  }
+
   /** Mask label assigned to a string object ID by selectIndices, if any. */
   getLabelForObject(objectId: string): number | undefined {
     return this.labelByObjectId.get(objectId);
@@ -421,4 +492,8 @@ export class GaussianObjectHighlighter {
       lift: { ...selection.lift },
     };
   }
+}
+
+function equalIndices(a: Uint32Array, b: Uint32Array): boolean {
+  return a.length === b.length && a.every((id, index) => id === b[index]);
 }

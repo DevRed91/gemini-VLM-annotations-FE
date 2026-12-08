@@ -78,7 +78,12 @@ export interface DemoHost {
   annotateMultiViewObject(
     selected: SelectedMultiViewObject,
     isCurrent?: () => boolean,
+    options?: { replaceManual?: boolean },
   ): Promise<{ apartmentId: string } | null>;
+  /** A hand-edited annotation that a detection with this identity or label would replace. */
+  findManualAnnotation?(objectId: string, label: string): { apartmentId: string } | null;
+  /** Where the box editor reads the saved Front/Side/Top captures to project its draft into. */
+  boxEditCaptureSource?: (() => readonly { title: string; snapshot: ViewSnapshot }[]) | null;
 }
 
 export interface DemoOptions {
@@ -290,6 +295,17 @@ export class DemoController {
       delete (host as Partial<DemoHost>).captureViewSnapshot;
     });
 
+    // The manual box editor previews its draft inside the captures taken here.
+    host.boxEditCaptureSource = () => {
+      const generation = this.host.liveWorldState().worldGeneration;
+      return this.presentationStore.slots()
+        .filter((capture): capture is PresentationCapture => capture !== null && capture.snapshot.worldGeneration === generation)
+        .map((capture) => ({ title: slotTitle(capture.slot), snapshot: capture.snapshot }));
+    };
+    this.cleanups.push(() => {
+      host.boxEditCaptureSource = null;
+    });
+
     this.hud = new Hud({
       setMode: (mode) => this.setMode(mode),
       capture: () => this.capture(),
@@ -408,11 +424,14 @@ export class DemoController {
     if (!panel) return;
     const dropped = this.presentationStore.dropOtherWorlds(this.host.liveWorldState().worldGeneration);
     if (dropped > 0) this.invalidateMultiViewReview();
+    const workflowState = this.multiViewWorkflow.state();
+    const highlighted = workflowState.detections.find((object) => object.id === workflowState.selectedObjectId);
     panel.render({
       sceneLabel: sceneLabelFromUrl(this.host.currentWorldUrl),
       captures: this.presentationStore.slots(),
-      ...this.multiViewWorkflow.state(),
+      ...workflowState,
       selectionPlacing: this.multiViewPlacementPending,
+      selectionReplacesManual: Boolean(highlighted && this.host.findManualAnnotation?.(highlighted.id, highlighted.label)),
     });
   }
 
@@ -478,7 +497,10 @@ export class DemoController {
     this.syncPresentation();
     try {
       if (!isCurrent()) return;
-      const annotation = await this.host.annotateMultiViewObject(selected, isCurrent);
+      // Reaching this point means the presenter pressed the explicit "Replace manual box
+      // with detection" action; a hand-corrected box is never overwritten any other way.
+      const replaceManual = Boolean(this.host.findManualAnnotation?.(selected.objectId, selected.label));
+      const annotation = await this.host.annotateMultiViewObject(selected, isCurrent, { replaceManual });
       if (!isCurrent()) {
         if (placementId === this.multiViewPlacementSequence) {
           this.multiViewWorkflow.cancelConfirmation();

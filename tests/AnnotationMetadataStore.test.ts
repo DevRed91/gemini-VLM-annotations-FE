@@ -140,3 +140,53 @@ describe("scene annotation metadata persistence", () => {
     );
   });
 });
+
+describe("manual box corrections", () => {
+  function editedRecord() {
+    return createSceneAnnotationRecord({
+      annotationId: "annotation-7",
+      label: "Sofa",
+      position: new THREE.Vector3(1, 1, 1),
+      worldObb: new OBB({ position: new THREE.Vector3(1, 0.5, 1), size: new THREE.Vector3(1.4, 1, 0.8) }),
+      dimensions: { width: 1.4, height: 1, depth: 0.8 },
+      manualBox: true,
+      sourceObjectId: "  sofa-1  ",
+    });
+  }
+
+  test("a hand-edited box and its detection identity survive save, reload and re-save", () => {
+    const storage = new MemoryStorage();
+    createSceneAnnotationMetadataStore("/Apartment.sog", storage).save(editedRecord());
+    const reloaded = createSceneAnnotationMetadataStore("/Apartment.sog", storage).get("annotation-7");
+    assert.equal(reloaded?.manualBox, true);
+    assert.equal(reloaded?.sourceObjectId, "sofa-1");
+    assert.deepEqual(reloaded?.dimensions, { width: 1.4, height: 1, depth: 0.8 });
+    assert.equal(reloaded?.geometry.obb?.size.x, 1.4);
+  });
+
+  test("records without a manual edit stay unflagged and carry no extra fields", () => {
+    const plain = record("annotation-1");
+    assert.equal("manualBox" in plain, false);
+    assert.equal("sourceObjectId" in plain, false);
+    const storage = new MemoryStorage();
+    const store = createSceneAnnotationMetadataStore("/Apartment.sog", storage);
+    store.save(plain);
+    assert.equal(store.get("annotation-1")?.manualBox, undefined);
+  });
+
+  test("replacing a record under the same annotation ID overwrites the corrected geometry", () => {
+    const storage = new MemoryStorage();
+    const store = createSceneAnnotationMetadataStore("/Apartment.sog", storage);
+    store.save(record("annotation-7", "Sofa"));
+    store.save(editedRecord());
+    assert.equal(store.list().length, 1);
+    assert.equal(store.get("annotation-7")?.manualBox, true);
+  });
+
+  test("only a literal true is accepted as the manual flag", () => {
+    const storage = new MemoryStorage();
+    const store = createSceneAnnotationMetadataStore("/Apartment.sog", storage);
+    store.save({ ...editedRecord(), manualBox: "yes" as never });
+    assert.equal(store.get("annotation-7")?.manualBox, undefined);
+  });
+});

@@ -16,6 +16,12 @@ const make = async (n = 20) => {
   return { splat, highlighter };
 };
 const ids = (a: Uint32Array) => Array.from(a);
+function assertLabelMatrix(highlighter: { mask: { transformTexture: THREE.DataTexture } }, label: number, matrix: THREE.Matrix4) {
+  const data = highlighter.mask.transformTexture.image.data as Float32Array;
+  for (let column = 0; column < 4; column++) for (let component = 0; component < 4; component++) {
+    assert.ok(Math.abs(data[(column * 256 + label) * 4 + component] - matrix.elements[column * 4 + component]) < 1e-6);
+  }
+}
 
 describe("GaussianObjectHighlighter.selectIndices", () => {
   test("writes exact indices, deduplicated and sorted, and reports what it dropped", async () => {
@@ -62,6 +68,54 @@ describe("GaussianObjectHighlighter.selectIndices", () => {
     await highlighter.clear(b.labelId);
     assert.equal(highlighter.mask.getLabelAt(3), a.labelId);
     assert.equal(highlighter.mask.getLabelAt(4), 0);
+  });
+
+  test("guarded edit sees hidden peer claims and preserves the winner of retained shared indices", async () => {
+    const { highlighter } = await make();
+    const a = (await highlighter.selectIndices("sofa", [1, 2]))!;
+    const b = (await highlighter.selectIndices("pillows", [2, 3]))!;
+    assert.equal(highlighter.mask.getLabelAt(2), b.labelId, "the newer peer is the visible winner");
+    assert.deepEqual(highlighter.mask.getClaimingLabels(2), [a.labelId, b.labelId], "both hidden and visible claims are reported");
+
+    const conflicts = await highlighter.updateIndicesPreservingOwnership(
+      "sofa", Uint32Array.from([1, 2, 4]), Uint32Array.from([1, 2]), Uint32Array.from([4]),
+    );
+    assert.equal(conflicts?.status, "committed", "unclaimed new membership commits");
+    assert.equal(highlighter.mask.getLabelAt(2), b.labelId, "retained shared ownership priority stays unchanged");
+
+    // A newly committed peer claim between preview and Apply must reject the edit atomically.
+    const laterPeer = (await highlighter.selectIndices("lamp", [5]))!;
+    const conflict = await highlighter.updateIndicesPreservingOwnership(
+      "sofa", Uint32Array.from([1, 2, 4, 5]), Uint32Array.from([1, 2, 4]), Uint32Array.from([5]),
+    );
+    assert.equal(conflict?.status, "peer-claimed");
+    assert.deepEqual(Array.from(highlighter.getIndexSelection("sofa")!.selectedIds), [1, 2, 4]);
+    assert.equal(highlighter.mask.getLabelAt(5), laterPeer.labelId);
+
+    const deltaA = new THREE.Matrix4().makeTranslation(1, 0, 0);
+    const deltaB = new THREE.Matrix4().makeTranslation(0, 2, 0);
+    highlighter.setTransform("sofa", deltaA);
+    highlighter.setTransform("pillows", deltaB);
+    assert.equal(highlighter.mask.getLabelAt(1), a.labelId, "sofa-exclusive splat follows the sofa transform");
+    assert.equal(highlighter.mask.getLabelAt(2), b.labelId, "shared splat follows the preserved peer winner");
+    assert.equal(highlighter.mask.getLabelAt(3), b.labelId, "pillow-exclusive splat follows the peer transform");
+    assert.equal(highlighter.mask.getLabelAt(4), a.labelId, "approved addition follows the sofa transform");
+    assertLabelMatrix(highlighter, a.labelId, deltaA);
+    assertLabelMatrix(highlighter, b.labelId, deltaB);
+    highlighter.dispose();
+  });
+
+  test("a cancelled guarded commit does not change membership", async () => {
+    const { highlighter } = await make();
+    const a = (await highlighter.selectIndices("sofa", [1, 2]))!;
+    const result = await highlighter.updateIndicesPreservingOwnership(
+      "sofa", Uint32Array.from([1, 2, 3]), Uint32Array.from([1, 2]), Uint32Array.from([3]), () => false,
+    );
+    assert.equal(result, null);
+    assert.deepEqual(Array.from(highlighter.getIndexSelection("sofa")!.selectedIds), [1, 2]);
+    assert.equal(highlighter.mask.getLabelAt(3), 0);
+    assert.equal(a.labelId, highlighter.mask.getLabelAt(1));
+    highlighter.dispose();
   });
 
   test("labels are never reused within a world, including after clear and alongside select(obb)", async () => {

@@ -21,6 +21,8 @@ export interface PresentationModel {
   selectedObjectId: string | null;
   selectionConfirmed: boolean;
   selectionPlacing: boolean;
+  /** The selected detection matches an annotation whose box was corrected by hand. */
+  selectionReplacesManual?: boolean;
 }
 
 export interface PresentationActions {
@@ -120,7 +122,7 @@ export class PresentationPanel {
   private readonly review = el("section", "pres__review");
   private readonly cards = new Map<CaptureSlotId, Card>();
   /** What the review DOM was last built from; null while closed or never built. */
-  private reviewShown: { detections: PresentationModel["detections"]; captureIds: string; selectedObjectId: string | null; selectionConfirmed: boolean; selectionPlacing: boolean } | null = null;
+  private reviewShown: { detections: PresentationModel["detections"]; captureIds: string; selectedObjectId: string | null; selectionConfirmed: boolean; selectionPlacing: boolean; selectionReplacesManual: boolean } | null = null;
   private showMasks = true;
   private noticeTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly flashTimers = new Map<CaptureSlotId, ReturnType<typeof setTimeout>>();
@@ -201,11 +203,12 @@ export class PresentationPanel {
         selectedObjectId: model.selectedObjectId,
         selectionConfirmed: model.selectionConfirmed,
         selectionPlacing: model.selectionPlacing,
+        selectionReplacesManual: model.selectionReplacesManual === true,
       };
       const shown = this.reviewShown;
       const unchanged = shown !== null && shown.detections === next.detections && shown.captureIds === next.captureIds
         && shown.selectedObjectId === next.selectedObjectId && shown.selectionConfirmed === next.selectionConfirmed
-        && shown.selectionPlacing === next.selectionPlacing;
+        && shown.selectionPlacing === next.selectionPlacing && shown.selectionReplacesManual === next.selectionReplacesManual;
       if (!unchanged) {
         this.renderReview(model);
         this.reviewShown = next;
@@ -382,13 +385,18 @@ export class PresentationPanel {
       }).join(" · ");
       main.append(el("div", "pres__selection-state", states));
       const actions = el("div", "pres__review-actions");
+      const replacesManual = model.selectionReplacesManual === true;
       const continueLabel = model.selectionPlacing
         ? "Placing annotation…"
-        : model.selectionConfirmed ? "Selection confirmed" : "Continue with Selected Object";
+        : model.selectionConfirmed ? "Selection confirmed"
+        : replacesManual ? "Replace manual box with detection" : "Continue with Selected Object";
       const continueButton = el("button", "pres__continue", continueLabel);
       continueButton.type = "button";
       continueButton.disabled = model.selectionConfirmed || model.selectionPlacing;
       continueButton.addEventListener("click", () => this.actions.continueWithSelectedObject());
+      if (replacesManual && !model.selectionConfirmed && !model.selectionPlacing) {
+        main.append(el("div", "pres__selection-state", "This object's box was corrected by hand. It stays as it is unless you replace it with this detection."));
+      }
       actions.append(continueButton);
       main.append(actions);
     }

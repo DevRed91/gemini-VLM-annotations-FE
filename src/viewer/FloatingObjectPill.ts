@@ -12,12 +12,15 @@ export interface FloatingObjectPillCallbacks {
   onModeChange: (mode: TransformGizmoMode) => void;
   onReset: () => void;
   onClose: () => void;
+  /** Opens manual box editing. Omit when the annotation has no editable box. */
+  onEditBox?: () => void;
 }
 
 const ICONS = {
   move: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 9l-3 3 3 3M9 5l3-3 3 3M15 19l-3 3-3-3M19 9l3 3-3 3M2 12h20M12 2v20"/></svg>',
   rotate: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>',
   reset: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>',
+  editBox: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="1"/><path d="M3 5h4M3 19h4M17 5h4M17 19h4M5 3v4M19 3v4M5 17v4M19 17v4"/></svg>',
   info: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg>',
   close: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>',
 } as const;
@@ -43,6 +46,7 @@ export class FloatingObjectPill {
   private readonly moveBtn: HTMLButtonElement;
   private readonly rotateBtn: HTMLButtonElement;
   private readonly resetBtn: HTMLButtonElement;
+  private readonly editBtn: HTMLButtonElement;
   private readonly infoBtn: HTMLButtonElement;
   private readonly closeBtn: HTMLButtonElement;
   private readonly callbacks: FloatingObjectPillCallbacks;
@@ -90,13 +94,15 @@ export class FloatingObjectPill {
     this.moveBtn = makeButton("move", "Move (T)", "Move object", ICONS.move);
     this.rotateBtn = makeButton("rotate", "Rotate (R)", "Rotate object", ICONS.rotate);
     this.resetBtn = makeButton("reset", "Reset transform", "Reset transform", ICONS.reset);
+    this.editBtn = makeButton("edit-box", "Edit box (E)", "Edit box", ICONS.editBox);
+    this.editBtn.hidden = !callbacks.onEditBox;
     this.infoBtn = makeButton("info", "Details (I)", "Object details", ICONS.info);
     this.closeBtn = makeButton("close", "Close (Esc)", "Close object controls", ICONS.close);
     this.resetBtn.disabled = true;
     const divider = document.createElement("div");
     divider.className = "spatial-pill-divider";
     divider.setAttribute("aria-hidden", "true");
-    bar.append(this.moveBtn, this.rotateBtn, this.resetBtn, this.infoBtn, divider, this.closeBtn);
+    bar.append(this.moveBtn, this.rotateBtn, this.resetBtn, this.editBtn, this.infoBtn, divider, this.closeBtn);
 
     const stem = document.createElement("div");
     stem.className = "spatial-pill-stem";
@@ -172,6 +178,7 @@ export class FloatingObjectPill {
     this.resetBtn.addEventListener("click", () => {
       if (this.dirty) this.callbacks.onReset();
     });
+    this.editBtn.addEventListener("click", () => this.callbacks.onEditBox?.());
     this.infoBtn.addEventListener("click", () => {
       this.infoOpen = !this.infoOpen;
       this.syncUI();
@@ -204,6 +211,9 @@ export class FloatingObjectPill {
     if (key === "t" || key === "r") {
       event.preventDefault();
       this.toggleMode(key === "t" ? "translate" : "rotate");
+    } else if (key === "e" && this.callbacks.onEditBox) {
+      event.preventDefault();
+      this.callbacks.onEditBox();
     } else if (key === "i") {
       event.preventDefault();
       this.infoOpen = !this.infoOpen;
