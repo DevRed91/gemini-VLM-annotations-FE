@@ -73,6 +73,12 @@ export interface DirectIndexSelectionSnapshot {
   selectedIds: Uint32Array;
 }
 
+export interface GaussianLabelInspection {
+  splatId: number;
+  labelId: number;
+  objectId: string | null;
+}
+
 export type GuardedIndexUpdateResult =
   | { status: "committed"; selectedIds: Uint32Array; mask: GaussianMaskUpdate }
   | { status: "stale-selection"; selectedIds: Uint32Array }
@@ -101,6 +107,7 @@ export class GaussianObjectHighlighter {
   private readonly indexSelections = new Map<number, StoredIndexSelection>();
   /** Stable string objectId -> label for this world. Never reassigned, so retired labels are never reused. */
   private readonly labelByObjectId = new Map<string, number>();
+  private readonly objectIdByLabel = new Map<number, string>();
   private queue: Promise<void> = Promise.resolve();
   private nextObjectId = 1;
   private worldGeneration = 0;
@@ -230,6 +237,7 @@ export class GaussianObjectHighlighter {
     if (labelId === undefined) {
       labelId = this.allocateObjectId();
       this.labelByObjectId.set(objectId, labelId);
+      this.objectIdByLabel.set(labelId, objectId);
     }
     const label = labelId;
     const existing = this.indexSelections.get(label);
@@ -334,6 +342,20 @@ export class GaussianObjectHighlighter {
   /** Mask label assigned to a string object ID by selectIndices, if any. */
   getLabelForObject(objectId: string): number | undefined {
     return this.labelByObjectId.get(objectId);
+  }
+
+  /** Read current CPU R8UI labels. Invalid storage indices throw; duplicates are preserved. */
+  getLabelsForIndices(indices: readonly number[] | Uint32Array): GaussianLabelInspection[] {
+    if (!indices || !Number.isSafeInteger(indices.length) || indices.length < 0) {
+      throw new TypeError("indices must be an array-like collection of storage indices");
+    }
+    return Array.from(indices, (splatId) => {
+      if (!Number.isSafeInteger(splatId) || splatId < 0 || splatId >= this.mask.numSplats) {
+        throw new RangeError("storage index is out of range");
+      }
+      const labelId = this.mask.getLabelAt(splatId);
+      return { splatId, labelId, objectId: labelId === 0 ? null : this.objectIdByLabel.get(labelId) ?? null };
+    });
   }
 
   /** Apply a rigid delta to the exact-index selection owned by objectId. */

@@ -14,6 +14,8 @@ export interface FloatingObjectPillCallbacks {
   onClose: () => void;
   /** Opens manual box editing. Omit when the annotation has no editable box. */
   onEditBox?: () => void;
+  /** Opens opt-in Gaussian diagnostics. Omit outside development builds. */
+  onDiagnostics?: () => void;
 }
 
 const ICONS = {
@@ -22,6 +24,7 @@ const ICONS = {
   reset: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>',
   editBox: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="1"/><path d="M3 5h4M3 19h4M17 5h4M17 19h4M5 3v4M19 3v4M5 17v4M19 17v4"/></svg>',
   info: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg>',
+  diagnostics: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19V5M4 19h16"/><path d="m7 15 4-4 3 2 5-7"/><circle cx="7" cy="15" r=".7"/><circle cx="11" cy="11" r=".7"/><circle cx="14" cy="13" r=".7"/><circle cx="19" cy="6" r=".7"/></svg>',
   close: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>',
 } as const;
 
@@ -48,6 +51,7 @@ export class FloatingObjectPill {
   private readonly resetBtn: HTMLButtonElement;
   private readonly editBtn: HTMLButtonElement;
   private readonly infoBtn: HTMLButtonElement;
+  private readonly diagnosticsBtn: HTMLButtonElement;
   private readonly closeBtn: HTMLButtonElement;
   private readonly callbacks: FloatingObjectPillCallbacks;
   private readonly projected = new THREE.Vector3();
@@ -97,12 +101,14 @@ export class FloatingObjectPill {
     this.editBtn = makeButton("edit-box", "Edit box (E)", "Edit box", ICONS.editBox);
     this.editBtn.hidden = !callbacks.onEditBox;
     this.infoBtn = makeButton("info", "Details (I)", "Object details", ICONS.info);
+    this.diagnosticsBtn = makeButton("diagnostics", "Gaussian diagnostics", "Gaussian diagnostics", ICONS.diagnostics);
+    this.diagnosticsBtn.hidden = !callbacks.onDiagnostics;
     this.closeBtn = makeButton("close", "Close (Esc)", "Close object controls", ICONS.close);
     this.resetBtn.disabled = true;
     const divider = document.createElement("div");
     divider.className = "spatial-pill-divider";
     divider.setAttribute("aria-hidden", "true");
-    bar.append(this.moveBtn, this.rotateBtn, this.resetBtn, this.editBtn, this.infoBtn, divider, this.closeBtn);
+    bar.append(this.moveBtn, this.rotateBtn, this.resetBtn, this.editBtn, this.infoBtn, this.diagnosticsBtn, divider, this.closeBtn);
 
     const stem = document.createElement("div");
     stem.className = "spatial-pill-stem";
@@ -153,7 +159,7 @@ export class FloatingObjectPill {
       this.root.dataset.hidden = "true";
       return;
     }
-    const marginX = Math.min(148, viewport.width / 2);
+    const marginX = Math.min(170, viewport.width / 2);
     const minY = this.infoOpen ? 220 : 76;
     const x = Math.min(Math.max((this.projected.x * 0.5 + 0.5) * viewport.width, marginX), viewport.width - marginX);
     const y = Math.min(Math.max((-this.projected.y * 0.5 + 0.5) * viewport.height, minY), viewport.height - 24);
@@ -183,6 +189,7 @@ export class FloatingObjectPill {
       this.infoOpen = !this.infoOpen;
       this.syncUI();
     });
+    this.diagnosticsBtn.addEventListener("click", () => this.callbacks.onDiagnostics?.());
     this.closeBtn.addEventListener("click", () => this.callbacks.onClose());
     window.addEventListener("keydown", this.handleKeyDown);
   }

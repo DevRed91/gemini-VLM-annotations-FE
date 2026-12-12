@@ -207,6 +207,51 @@ describe("multi-view Gaussian lifter", () => {
     assert.ok(a.indices instanceof Uint32Array);
   });
 
+  test("opt-in splat traces preserve membership indices and OBB", async () => {
+    const splat = buildSplat();
+    const views = observations(splat);
+    const baseline = await run(splat, views);
+    const empty = await run(splat, views, { diagnosticSplatIds: [] });
+    const inspected = await run(splat, views, { diagnosticSplatIds: [0, 0, cubeIndices[0], splat.numSplats + 5] });
+    const typed = await run(splat, views, { diagnosticSplatIds: Uint32Array.from([cubeIndices[1]]) });
+    assert.deepEqual([...empty.indices], [...baseline.indices]);
+    assert.deepEqual([...inspected.indices], [...baseline.indices]);
+    assert.deepEqual([...typed.indices], [...baseline.indices]);
+    assert.deepEqual(empty.obb, baseline.obb);
+    assert.deepEqual(inspected.obb, baseline.obb);
+    assert.deepEqual(typed.obb, baseline.obb);
+    assert.equal(baseline.diagnostics.splatTraces, undefined);
+    assert.equal(empty.diagnostics.splatTraces, undefined);
+    const trace = inspected.diagnostics.splatTraces!.find((entry) => entry.splatId === cubeIndices[0])!;
+    assert.equal(trace.foundInSource, true);
+    assert.equal(trace.finalMember, baseline.indices.includes(cubeIndices[0]));
+    assert.ok(trace.preStageB);
+    assert.deepEqual(inspected.diagnostics.invalidDiagnosticSplatIds, [splat.numSplats + 5]);
+    assert.deepEqual(typed.diagnostics.splatTraces!.map((entry) => entry.splatId), [cubeIndices[1]]);
+  });
+
+  test("trace evidence is null when unevaluated: abstains carry no coverage, residuals stay target/peer-specific", async () => {
+    const splat = buildSplat();
+    const views = observations(splat);
+    const baseline = await run(splat, views);
+    const all = [...cubeIndices, ...wallIndices];
+    const traced = await run(splat, views, { diagnosticSplatIds: all });
+    assert.deepEqual([...traced.indices], [...baseline.indices]);
+    assert.deepEqual(traced.obb, baseline.obb);
+    let abstainWithRealResidual = 0;
+    for (const trace of traced.diagnostics.splatTraces!) {
+      for (const v of trace.stageB?.views ?? []) {
+        if (v.status === "abstain") {
+          assert.equal(v.maskCoverage, null, "abstain must not report mask coverage");
+          if (v.targetDepthResidual !== null && v.targetDepthResidual > 0) abstainWithRealResidual++;
+        }
+        if (v.status !== "peer") assert.equal(v.peerDepthResidual, null, "non-peer vote has no peer residual");
+        if (v.maskCoverage === null) assert.ok(v.status === "abstain" || v.status === "background");
+      }
+    }
+    assert.ok(abstainWithRealResidual > 0, "occluded wall splats keep their measured target residual");
+  });
+
   test("limitation: Gaussians no view can see are not lifted (hidden far corner abstains everywhere)", async () => {
     const splat = buildSplat();
     const result = await run(splat, observations(splat));
@@ -439,6 +484,19 @@ describe("multi-view Gaussian lifter", () => {
       // Fixed 0.08 tolerance: tighter than the 0.1 gap between the two surfaces, wider than a splat radius.
       options: { raysPerView: 120, bboxPaddingRatio: 0.3, useAdaptiveDepthTolerance: false, depthToleranceSceneUnits: 0.08 },
     });
+    const traced = await liftMultiViewGaussians({
+      splat: splat as never,
+      worldGeneration: GEN,
+      views: [{ view: "front", snapshot, visible: true, mask: projectedBoundsMask(snapshot, [-0.65, -0.35, 0], [0.25, 0.35, 0]) }],
+      peerObjects: [{ objectId: "neighbour", view: "front", snapshot, visible: true, mask: projectedBoundsMask(snapshot, [-0.25, -0.35, -0.1], [0.65, 0.35, -0.1]) }],
+      options: { raysPerView: 120, bboxPaddingRatio: 0.3, useAdaptiveDepthTolerance: false, depthToleranceSceneUnits: 0.08, diagnosticSplatIds: [...targetPoints, ...peerPoints].map((_, i) => i) },
+    });
+    assert.deepEqual([...traced.indices], [...result.indices], "tracing leaves membership unchanged");
+    const traceViews = traced.diagnostics.splatTraces!.flatMap((t) => t.stageB?.views ?? []);
+    const surfacePeer = traceViews.filter((v) => v.status === "peer");
+    assert.ok(surfacePeer.length > 0, "peer-surface scene yields peer votes");
+    assert.ok(surfacePeer.some((v) => v.peerDepthResidual !== null && Number.isFinite(v.peerDepthResidual)), "peer residual measured from the peer surface");
+    assert.ok(traceViews.filter((v) => v.status !== "peer").every((v) => v.peerDepthResidual === null));
     const selected = new Set(result.indices);
     assert.deepEqual(result.diagnostics.duplicatePeerIds, [], "overlapping but distinct peers are kept");
     // Target splats clear of the overlap are all kept.
@@ -1044,6 +1102,27 @@ describe("scoreCandidate (soft scorer)", () => {
     assert.ok(Math.abs(owned.scorePeerMax - 1.8) < 1e-12);
     assert.equal(owned.accept, false);
   });
+
+  test("peer rejection attribution follows the shared-view comparison, not maximum aggregate score", () => {
+    const votes = {
+      opacity: 1,
+      views: [
+        { ...view("positive", 0.5), view: "front" as LiftView },
+        view("peer", 0, 0, { peerCoverages: [
+          { objectId: "lower-total-rejector", coverage: 0.6 },
+          { objectId: "max-total-nonrejector", coverage: 0.9 },
+        ] }),
+        { ...view("positive", 1), view: "side" as LiftView },
+      ],
+    };
+    const score = scoreCandidate(votes, { peerViews: new Map([
+      ["lower-total-rejector", new Set<LiftView>(["front"])],
+      ["max-total-nonrejector", new Set<LiftView>(["side"])],
+    ]) });
+    assert.equal(score.maxScorePeerId, "max-total-nonrejector");
+    assert.deepEqual(score.rejectingPeerIds, ["lower-total-rejector"]);
+    assert.equal(score.accept, false);
+  });
 });
 
 describe("shadow diagnostics in the lifter", () => {
@@ -1363,7 +1442,28 @@ describe("resting cushion: enclosing container peers and back-shell expansion", 
     ];
     const peerObjects = views.flatMap(({ view, snapshot }) => peerSpec.map(([objectId, min, max]): PeerViewObservation =>
       ({ objectId, view, snapshot, visible: true, mask: projectedBoundsMask(snapshot, min, max) })));
-    const result = await liftMultiViewGaussians({ splat: splat as never, worldGeneration: GEN, views, peerObjects, options: { raysPerView: 120 } });
+    const baseline = await liftMultiViewGaussians({ splat: splat as never, worldGeneration: GEN, views, peerObjects, options: { raysPerView: 120 } });
+    const result = await liftMultiViewGaussians({
+      splat: splat as never, worldGeneration: GEN, views, peerObjects,
+      options: { raysPerView: 120, diagnosticSplatIds: [0, houndstooth.length - 1, houndstooth.length] },
+    });
+    assert.deepEqual([...result.indices], [...baseline.indices]);
+    assert.deepEqual(result.obb, baseline.obb);
+    // This scene's peer votes all come through the under-hang envelope, which has no peer surface probe:
+    // the peer residual must be null (not a synthetic 0) while the target residual stays measured.
+    const peerTrace = (await liftMultiViewGaussians({
+      splat: splat as never, worldGeneration: GEN, views, peerObjects,
+      options: { raysPerView: 120, diagnosticSplatIds: houndstooth.map((_, i) => i) },
+    })).diagnostics.splatTraces!;
+    const peerVotes = peerTrace.flatMap((t) => t.stageB?.views ?? []).filter((v) => v.status === "peer");
+    assert.ok(peerVotes.length > 0, "scene must produce peer votes");
+    for (const v of peerVotes) {
+      assert.equal(v.peerDepthResidual, null);
+      assert.ok(v.targetDepthResidual === null || Number.isFinite(v.targetDepthResidual));
+    }
+    for (const v of peerTrace.flatMap((t) => t.stageB?.views ?? []).filter((x) => x.status !== "peer")) assert.equal(v.peerDepthResidual, null);
+    assert.deepEqual(result.diagnostics.splatTraces!.map((trace) => trace.finalMember),
+      [0, houndstooth.length - 1, houndstooth.length].map((id) => baseline.indices.includes(id)));
     const selected = new Set(result.indices);
 
     const rightLobe = houndstooth.map((g, i) => ({ g, i })).filter(({ g }) => g.center[0] >= 0.07);

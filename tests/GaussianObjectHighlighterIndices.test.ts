@@ -70,6 +70,32 @@ describe("GaussianObjectHighlighter.selectIndices", () => {
     assert.equal(highlighter.mask.getLabelAt(4), 0);
   });
 
+  test("read-only label inspection reports CPU ownership, preserves duplicates, and rejects invalid indices", async () => {
+    const { highlighter } = await make();
+    const beforeUploads = highlighter.mask.uploadSubmissions;
+    const a = (await highlighter.selectIndices("a", [1, 2, 3]))!;
+    const b = (await highlighter.selectIndices("b", [3, 4]))!;
+    const afterUploads = highlighter.mask.uploadSubmissions;
+    const records = highlighter.getLabelsForIndices([1, 3, 3, 4, 5]);
+    assert.deepEqual(records, [
+      { splatId: 1, labelId: a.labelId, objectId: "a" },
+      { splatId: 3, labelId: b.labelId, objectId: "b" },
+      { splatId: 3, labelId: b.labelId, objectId: "b" },
+      { splatId: 4, labelId: b.labelId, objectId: "b" },
+      { splatId: 5, labelId: 0, objectId: null },
+    ]);
+    records[0].labelId = 255;
+    assert.equal(highlighter.mask.getLabelAt(1), a.labelId);
+    assert.equal(highlighter.mask.uploadSubmissions, afterUploads);
+    assert.ok(afterUploads > beforeUploads);
+    await highlighter.clear(b.labelId);
+    assert.deepEqual(highlighter.getLabelsForIndices([3, 4]), [
+      { splatId: 3, labelId: a.labelId, objectId: "a" },
+      { splatId: 4, labelId: 0, objectId: null },
+    ]);
+    assert.throws(() => highlighter.getLabelsForIndices([20]), RangeError);
+  });
+
   test("guarded edit sees hidden peer claims and preserves the winner of retained shared indices", async () => {
     const { highlighter } = await make();
     const a = (await highlighter.selectIndices("sofa", [1, 2]))!;

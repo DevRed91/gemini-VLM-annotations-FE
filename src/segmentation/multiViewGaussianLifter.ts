@@ -33,6 +33,8 @@ export interface PeerViewObservation extends ViewObservation {
 }
 
 export interface MultiViewLiftOptions {
+  /** Opt-in storage indices to trace. Empty or omitted disables all trace storage. */
+  diagnosticSplatIds?: readonly number[] | Uint32Array;
   /** Max mask-constrained probe rays per view (target and each peer). Default 40. Each ray costs ~35 ms on a large splat. */
   raysPerView?: number;
   /** Search-volume padding as a fraction of the largest surface-hit extent. Default 0.15. */
@@ -107,6 +109,10 @@ export interface ExcludedView {
 }
 
 export interface MultiViewLiftDiagnostics {
+  /** Present only when diagnosticSplatIds contains at least one valid requested ID. */
+  readonly splatTraces?: SplatDiagnosticTrace[];
+  /** Requested IDs rejected as malformed before scanning. */
+  readonly invalidDiagnosticSplatIds?: readonly number[];
   /** Views that took part in Stage B voting. */
   readonly viewsUsed: readonly LiftView[];
   readonly excludedViews: readonly ExcludedView[];
@@ -163,6 +169,38 @@ export interface MultiViewLiftDiagnostics {
   /** Shadow only: candidates unanimous accepted that the scorer would reject. */
   readonly shadowWouldRejectCount: number;
   readonly durationMs: number;
+}
+
+export type SplatMembershipSource = "stageB" | "colourRescue" | "expandInterior" | "rejected";
+export type StageBRejectionBucket = "accepted" | "peer" | "background" | "insufficient";
+export interface SplatDiagnosticTrace {
+  readonly splatId: number;
+  foundInSource: boolean;
+  /** False when the lifting pipeline exited before its source scan could establish presence. */
+  sourceScanPerformed: boolean;
+  preStageB?: {
+    opacity: number | null;
+    passedMinOpacity: boolean | null;
+    inSearchVolume: boolean | null;
+    reachedStageB: boolean;
+    stageAGate: "passed" | "rejected-invalid-geometry" | "rejected-opacity" | "rejected-aabb" | "rejected-scale" | "rejected-floor" | "rejected-other";
+  };
+  stageB?: {
+    views: readonly { view: LiftView; status: CandidateVoteStatus; maskCoverage: number | null; targetDepthResidual: number | null; peerDepthResidual: number | null; depthTolerance: number | null }[];
+    scoreTarget: number | null;
+    scoreBackground: number | null;
+    scorePeerMax: number | null;
+    maxScorePeerId: string | null;
+    rejectingPeerIds: string[];
+    peerComparisons: readonly { peerId: string; peerScore: number; sharedViewTargetScore: number; rejected: boolean }[];
+    rejectionBucket: StageBRejectionBucket;
+  };
+  recovery?: {
+    colourRescue?: { evaluated: boolean; accepted: boolean };
+    expandInterior?: { evaluated: boolean; accepted: boolean };
+  };
+  membershipSource: SplatMembershipSource;
+  finalMember: boolean;
 }
 
 export interface MultiViewLiftResult {
@@ -484,6 +522,12 @@ export interface CandidateViewVote {
   readonly depthTolerance: number;
   /** For `peer` votes: every peer that owned the candidate in this view, with its mask coverage. */
   readonly peerCoverages?: readonly { readonly objectId: string; readonly coverage: number }[];
+  /** Diagnostic-only provenance, set only for inspected candidates; never read by scoring. null = not evaluated. */
+  readonly diagnosticEvidence?: {
+    readonly coverageEvaluated: boolean;
+    readonly targetResidual: number | null;
+    readonly peerResidual: number | null;
+  };
 }
 
 export interface CandidateVotes {
@@ -528,8 +572,13 @@ export interface CandidateScore {
   readonly scoreTarget: number;
   readonly scoreBackground: number;
   readonly scorePeerMax: number;
+  readonly maxScorePeerId: string | null;
+  readonly rejectingPeerIds: readonly string[];
+  readonly peerComparisons: readonly { peerId: string; peerScore: number; sharedViewTargetScore: number; rejected: boolean }[];
   readonly accept: boolean;
 }
+
+const NO_PEER_COMPARISONS: readonly { peerId: string; peerScore: number; sharedViewTargetScore: number; rejected: boolean }[] = [];
 
 const DEFAULT_SCORED_BACKGROUND_PRIOR = 0.05;
 
@@ -553,6 +602,8 @@ export function scoreCandidate(
      * tabletop occludes, cannot outvote it). `scoreTarget > scoreBackground` stays on the full sum.
      */
     readonly peerViews?: ReadonlyMap<string, ReadonlySet<LiftView>>;
+    /** Enables per-peer comparison records only for an explicitly inspected candidate. */
+    readonly collectPeerComparisons?: boolean;
   } = {},
 ): CandidateScore {
   let scoreTarget = 0;
@@ -576,19 +627,29 @@ export function scoreCandidate(
     }
   }
   let scorePeerMax = 0;
+  let maxScorePeerId: string | null = null;
+  const rejectingPeerIds: string[] = [];
+  const peerComparisons = options.collectPeerComparisons
+    ? [] as Array<{ peerId: string; peerScore: number; sharedViewTargetScore: number; rejected: boolean }>
+    : null;
   let peerWins = false;
   for (const [objectId, sum] of peerSums) {
-    scorePeerMax = Math.max(scorePeerMax, sum);
+    if (sum > scorePeerMax) { scorePeerMax = sum; maxScorePeerId = objectId; }
     const shared = options.peerViews?.get(objectId);
     const targetShared = shared
       ? targetByView.reduce((acc, entry) => (entry.view !== undefined && shared.has(entry.view) ? acc + entry.value : acc), 0)
       : scoreTarget;
-    if (sum > targetShared) peerWins = true;
+    const rejected = sum > targetShared;
+    peerComparisons?.push({ peerId: objectId, peerScore: sum, sharedViewTargetScore: targetShared, rejected });
+    if (rejected) { peerWins = true; rejectingPeerIds.push(objectId); }
   }
   return {
     scoreTarget,
     scoreBackground,
     scorePeerMax,
+    maxScorePeerId,
+    rejectingPeerIds,
+    peerComparisons: peerComparisons ?? NO_PEER_COMPARISONS,
     accept: scoreTarget > scoreBackground && !peerWins,
   };
 }
@@ -989,6 +1050,21 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
   if (!Number.isSafeInteger(numSplats) || numSplats < 0) {
     throw new RangeError("splat.numSplats must be a non-negative safe integer");
   }
+  const requestedDiagnostics = input.options?.diagnosticSplatIds;
+  const diagnosticEnabled = Boolean(requestedDiagnostics && requestedDiagnostics.length > 0);
+  const invalidDiagnosticSplatIds: number[] | null = diagnosticEnabled ? [] : null;
+  const diagnosticTraces = diagnosticEnabled ? new Map<number, SplatDiagnosticTrace>() : null;
+  if (requestedDiagnostics && diagnosticTraces) {
+    for (const splatId of requestedDiagnostics) {
+      if (!Number.isSafeInteger(splatId) || splatId < 0 || splatId >= numSplats) {
+        invalidDiagnosticSplatIds?.push(splatId);
+      } else if (!diagnosticTraces.has(splatId)) {
+        diagnosticTraces.set(splatId, {
+          splatId, foundInSource: false, sourceScanPerformed: false, membershipSource: "rejected", finalMember: false,
+        });
+      }
+    }
+  }
   const seen = new Set<LiftView>();
   for (const observation of views) {
     if (seen.has(observation.view)) throw new RangeError(`Duplicate observation for view "${observation.view}"`);
@@ -1286,6 +1362,10 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
       shadowWouldRescueCount: 0,
       shadowWouldRejectCount: 0,
       durationMs: performance.now() - start,
+      ...(diagnosticTraces ? {
+        splatTraces: [...diagnosticTraces.values()],
+        ...(invalidDiagnosticSplatIds?.length ? { invalidDiagnosticSplatIds: [...new Set(invalidDiagnosticSplatIds)] } : {}),
+      } : {}),
       ...extra,
     },
   });
@@ -1326,14 +1406,24 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
     }
   }
   const peerProbes: Array<{ x: number; y: number; z: number; color: Rgb }> = [];
+  if (diagnosticTraces) for (const trace of diagnosticTraces.values()) trace.sourceScanPerformed = true;
   splat.forEachSplat((index, center, scales, quaternion, opacity, splatColor) => {
     scannedCount++;
     // Spark reuses callback objects between invocations: copy immediately.
     centre.copy(center).applyMatrix4(world);
     const alpha = opacity;
+    const trace = diagnosticTraces && Number.isSafeInteger(index) ? diagnosticTraces.get(index) : undefined;
+    if (trace) trace.foundInSource = true;
     if (!Number.isSafeInteger(index) || index < 0 || index >= numSplats) return;
-    if (!Number.isFinite(centre.x) || !Number.isFinite(centre.y) || !Number.isFinite(centre.z)) return;
-    if (!(alpha >= options.minOpacity)) return;
+    if (!Number.isFinite(centre.x) || !Number.isFinite(centre.y) || !Number.isFinite(centre.z)) {
+      if (trace) trace.preStageB = { opacity: Number.isFinite(alpha) ? alpha : null, passedMinOpacity: null, inSearchVolume: null, reachedStageB: false, stageAGate: "rejected-invalid-geometry" };
+      return;
+    }
+    const passedMinOpacity = alpha >= options.minOpacity;
+    if (!passedMinOpacity) {
+      if (trace) trace.preStageB = { opacity: Number.isFinite(alpha) ? alpha : null, passedMinOpacity: false, inSearchVolume: null, reachedStageB: false, stageAGate: "rejected-opacity" };
+      return;
+    }
     if (
       peerHitBoxes.length > 0 && peerProbes.length < MAX_PEER_PROBES && splatColor &&
       [splatColor.r, splatColor.g, splatColor.b].every(Number.isFinite) &&
@@ -1341,13 +1431,23 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
     ) {
       peerProbes.push({ x: centre.x, y: centre.y, z: centre.z, color: [splatColor.r, splatColor.g, splatColor.b] });
     }
-    if (!box.containsPoint(centre)) return;
+    const inSearchVolume = box.containsPoint(centre);
+    if (!inSearchVolume) {
+      if (trace) trace.preStageB = { opacity: alpha, passedMinOpacity: true, inSearchVolume: false, reachedStageB: false, stageAGate: "rejected-aabb" };
+      return;
+    }
     // Cheap rejects are done: only now pay for copying the reused callback objects.
     const scale = scales.clone();
     const orientation = quaternion.clone();
-    if (![scale.x, scale.y, scale.z, orientation.x, orientation.y, orientation.z, orientation.w].every(Number.isFinite)) return;
+    if (![scale.x, scale.y, scale.z, orientation.x, orientation.y, orientation.z, orientation.w].every(Number.isFinite)) {
+      if (trace) trace.preStageB = { opacity: alpha, passedMinOpacity: true, inSearchVolume: true, reachedStageB: false, stageAGate: "rejected-invalid-geometry" };
+      return;
+    }
     const primitive = gaussianWorldCovariance(scale, orientation, world);
-    if (!Number.isFinite(primitive.maxScale)) return;
+    if (!Number.isFinite(primitive.maxScale)) {
+      if (trace) trace.preStageB = { opacity: alpha, passedMinOpacity: true, inSearchVolume: true, reachedStageB: false, stageAGate: "rejected-invalid-geometry" };
+      return;
+    }
     const sigma = verticalHorizontalSigma(primitive.covariance);
     candidates.push({
       index,
@@ -1361,6 +1461,7 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
         ? [splatColor.r, splatColor.g, splatColor.b]
         : null,
     });
+    if (trace) trace.preStageB = { opacity: alpha, passedMinOpacity: true, inSearchVolume: true, reachedStageB: false, stageAGate: "passed" };
   });
 
   // Support-slab geometry from the Stage A inlier hits. The upper support plane
@@ -1393,6 +1494,10 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
   const floorRejected = candidates.filter(isGrazingFloorSplat);
   const rejectedFloor = floorRejected.length;
   const floorRejectedSet = new Set(floorRejected);
+  if (diagnosticTraces) for (const candidate of floorRejected) {
+    const trace = diagnosticTraces.get(candidate.index);
+    if (trace?.preStageB) trace.preStageB = { ...trace.preStageB, reachedStageB: false, stageAGate: "rejected-floor" };
+  }
   const floorKept = rejectedFloor === 0 ? candidates : candidates.filter((candidate) => !floorRejectedSet.has(candidate));
 
   // A robust candidate-relative upper fence removes exceptionally broad floor
@@ -1418,6 +1523,15 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
     return true;
   });
   const rejectedScale = floorKept.length - scaleEligible.length;
+  if (diagnosticTraces) for (const candidate of floorKept) {
+    if (candidate.maxScale <= scaleFence || isUpperSlabPrimitive(candidate)) continue;
+    const trace = diagnosticTraces.get(candidate.index);
+    if (trace?.preStageB) trace.preStageB = { ...trace.preStageB, reachedStageB: false, stageAGate: "rejected-scale" };
+  }
+  if (diagnosticTraces) for (const candidate of scaleEligible) {
+    const trace = diagnosticTraces.get(candidate.index);
+    if (trace?.preStageB) trace.preStageB = { ...trace.preStageB, reachedStageB: true, stageAGate: "passed" };
+  }
   // Primitive-thickness floor for the adaptive tolerance: a Gaussian's centre can sit
   // about one primitive radius behind the surface its own probe ray reported, so a
   // tolerance below the typical primitive size would call every surface splat
@@ -1557,6 +1671,9 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
       return envelope !== undefined && x >= envelope.minX && x <= envelope.maxX && z >= envelope.minZ && z <= envelope.maxZ &&
         y >= envelope.minY;
     };
+    const traced = diagnosticTraces?.has(candidate.index) ?? false;
+    const evidence = (coverageEvaluated: boolean, targetResidual: number | null, peerResidual: number | null = null) =>
+      traced ? { diagnosticEvidence: { coverageEvaluated, targetResidual, peerResidual } } : {};
     for (const state of voting) {
       const projection = projectIntoView(state, candidate.center);
       if (!projection) continue; // behind the camera: this view cannot judge it
@@ -1564,7 +1681,7 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
       const tolerance = state.depthTolerance;
       if (projection.outside) {
         if (!state.viewportClipped) {
-          views.push({ view: state.view, status: "background", maskCoverage: 0, depthResidual: 0, depthTolerance: tolerance });
+          views.push({ view: state.view, status: "background", maskCoverage: 0, depthResidual: 0, depthTolerance: tolerance, ...evidence(false, null) });
         }
         continue;
       }
@@ -1575,7 +1692,7 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
       const targetResidual = nearest ? depth - nearest.depth : 0;
       if (nearest && targetResidual > tolerance) {
         occluded = true; // behind this view's visible target surface: abstain
-        views.push({ view: state.view, status: "abstain", maskCoverage: 0, depthResidual: targetResidual, depthTolerance: tolerance });
+        views.push({ view: state.view, status: "abstain", maskCoverage: 0, depthResidual: targetResidual, depthTolerance: tolerance, ...evidence(false, targetResidual) });
         continue;
       }
       const sigma = projectedSigma(state, candidate.covarianceWorld, clip);
@@ -1584,6 +1701,7 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
       let touchesUnderhangPeer = false;
       const owningPeers: { objectId: string; coverage: number }[] = [];
       let peerResidual = 0;
+      let peerResidualKnown = false;
       for (const peer of peersByView.get(state.view) ?? []) {
         const peerCoverage = maskCoverage(peer.mask, u, v, sigma.u, sigma.v);
         if (candidateUnderhang && underhangPeers.has(peer.objectId) && peerCoverage > 0) touchesUnderhangPeer = true;
@@ -1594,7 +1712,7 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
             continue;
           }
           if (!owningPeers.some((owner) => owner.objectId === peer.objectId)) {
-            if (owningPeers.length === 0) peerResidual = 0;
+            if (owningPeers.length === 0) { peerResidual = 0; peerResidualKnown = false; }
             owningPeers.push({ objectId: peer.objectId, coverage: Math.max(peerCoverage, 1) });
           }
           continue;
@@ -1619,14 +1737,14 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
         }
         if (hidesCandidate) behindPeer = true; // hidden by the peer in this view
         else {
-          if (owningPeers.length === 0) peerResidual = depth - peerSurface.depth;
+          if (owningPeers.length === 0) { peerResidual = depth - peerSurface.depth; peerResidualKnown = true; }
           owningPeers.push({ objectId: peer.objectId, coverage: peerCoverage });
         }
       }
       if (behindPeer) {
         hiddenByPeer = true;
         occluded = true; // occlusion by a peer is not evidence either way: abstain
-        views.push({ view: state.view, status: "abstain", maskCoverage: 0, depthResidual: targetResidual, depthTolerance: tolerance });
+        views.push({ view: state.view, status: "abstain", maskCoverage: 0, depthResidual: targetResidual, depthTolerance: tolerance, ...evidence(false, nearest ? targetResidual : null) });
         continue;
       }
       const targetCoverage = maskCoverage(state.mask, u, v, sigma.u, sigma.v);
@@ -1638,6 +1756,7 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
           depthResidual: peerResidual,
           depthTolerance: tolerance,
           peerCoverages: owningPeers,
+          ...evidence(true, nearest ? targetResidual : null, peerResidualKnown ? peerResidual : null),
         });
         continue;
       }
@@ -1651,6 +1770,7 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
           maskCoverage: targetCoverage,
           depthResidual: 0,
           depthTolerance: tolerance,
+          ...evidence(true, null),
         });
         continue;
       }
@@ -1662,13 +1782,14 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
         maskCoverage: targetCoverage,
         depthResidual: targetResidual,
         depthTolerance: tolerance,
+        ...evidence(true, targetResidual),
       });
     }
     // Peer ownership is decided per view and only wins on a strict majority of
     // the votes cast, so one noisy peer view cannot override the other views.
     const votes: CandidateVotes = { opacity: candidate.opacity, views };
     const decision = decideCandidate(votes, options);
-    const scored = scoreCandidate(votes, { ...options, peerViews });
+    const scored = scoreCandidate(votes, { ...options, peerViews, collectPeerComparisons: diagnosticTraces?.has(candidate.index) ?? false });
     const accepting = options.consensus === "scored" ? scored.accept : decision.outcome === "accept";
     return { views, occluded, hiddenByPeer, peerTouched, guardFired, decision, scored, accepting };
   };
@@ -1701,6 +1822,33 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
     if (e.scored.accept && (e.decision.outcome === "background" || e.decision.outcome === "insufficient")) shadowWouldRescue++;
     else if (!e.scored.accept && e.decision.outcome === "accept") shadowWouldReject++;
     const category = categorize(e);
+    if (diagnosticTraces) {
+      const trace = diagnosticTraces.get(candidate.index);
+      if (trace) {
+        trace.stageB = {
+          views: e.views.flatMap((vote) => vote.view === undefined ? [] : [{
+            view: vote.view,
+            status: vote.status,
+            maskCoverage: vote.diagnosticEvidence && vote.diagnosticEvidence.coverageEvaluated && Number.isFinite(vote.maskCoverage) ? vote.maskCoverage : null,
+            targetDepthResidual: vote.diagnosticEvidence?.targetResidual ?? null,
+            peerDepthResidual: vote.diagnosticEvidence?.peerResidual ?? null,
+            depthTolerance: Number.isFinite(vote.depthTolerance) ? vote.depthTolerance : null,
+          }]),
+          scoreTarget: e.scored ? e.scored.scoreTarget : null,
+          scoreBackground: e.scored ? e.scored.scoreBackground : null,
+          scorePeerMax: e.scored ? e.scored.scorePeerMax : null,
+          maxScorePeerId: e.scored?.maxScorePeerId ?? null,
+          rejectingPeerIds: [...(e.scored?.rejectingPeerIds ?? [])],
+          peerComparisons: e.scored?.peerComparisons.map((comparison) => ({ ...comparison })) ?? [],
+          rejectionBucket: category,
+        };
+        trace.recovery = {
+          colourRescue: { evaluated: false, accepted: false },
+          expandInterior: { evaluated: false, accepted: false },
+        };
+        trace.membershipSource = category === "accepted" ? "stageB" : "rejected";
+      }
+    }
     if (category === "accepted") {
       accept(candidate);
       continue;
@@ -1763,11 +1911,14 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
   if (peerPalettes.size > 0) {
     for (const entry of contested) {
       const e = evaluate(entry.candidate, (objectId) => colorFavorsTarget(entry.candidate.color, objectId));
+      const trace = diagnosticTraces?.get(entry.candidate.index);
+      if (trace) trace.recovery = { ...trace.recovery, colourRescue: { evaluated: true, accepted: Boolean(e.guardFired && e.accepting) } };
       if (!e.guardFired) continue;
       if (e.accepting) {
         counts[entry.category]--;
         accept(entry.candidate);
         colorRescued++;
+        if (trace) trace.membershipSource = "colourRescue";
       } else if (isUnclaimed(e)) {
         expansionPool.push(entry);
         colorFreed.push(entry.candidate);
@@ -1803,7 +1954,9 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
       });
       // View-independent admission tests, evaluated lazily once per pool member: 0 unknown, 1 pass, 2 fail.
       const staticVerdict = new Uint8Array(expansionPool.length);
+      const expansionEvaluated = diagnosticTraces ? new Uint8Array(expansionPool.length) : null;
       const passesStatic = (i: number): boolean => {
+        if (expansionEvaluated) expansionEvaluated[i] = 1;
         if (staticVerdict[i] === 0) {
           const { candidate } = expansionPool[i];
           // Inside the target's silhouette in at least one view and never clearly outside it in a view that
@@ -1872,8 +2025,16 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
       for (const i of admitted) {
         const { candidate, category } = expansionPool[i];
         accept(candidate);
+        const trace = diagnosticTraces?.get(candidate.index);
+        if (trace) { trace.recovery = { ...trace.recovery, expandInterior: { evaluated: true, accepted: true } }; trace.membershipSource = "expandInterior"; }
         // Pool members were counted in a rejection bucket; keep the counts a partition of the candidates.
         counts[category]--;
+      }
+      if (diagnosticTraces && expansionEvaluated) for (let i = 0; i < expansionPool.length; i++) {
+        const trace = diagnosticTraces.get(expansionPool[i].candidate.index);
+        if (trace && expansionEvaluated[i] && !admittedFlag[i]) {
+          trace.recovery = { ...trace.recovery, expandInterior: { evaluated: true, accepted: false } };
+        }
       }
       expandedCount = admitted.length;
     }
@@ -1881,6 +2042,10 @@ export async function liftMultiViewGaussians(input: MultiViewLiftInput): Promise
 
   accepted.sort((a, b) => a - b);
   const indices = Uint32Array.from(new Set(accepted));
+  if (diagnosticTraces) {
+    const members = new Set(indices);
+    for (const trace of diagnosticTraces.values()) trace.finalMember = members.has(trace.splatId);
+  }
   // Fit to the accepted Gaussian centres so the box spans the lifted object, not
   // the inset Stage A probe cloud; fall back to the surface hits with no members.
   const obbPoints = acceptedCenters.length > 0 ? acceptedCenters : inliers;

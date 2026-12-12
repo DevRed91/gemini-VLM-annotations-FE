@@ -68,6 +68,7 @@ import type { SelectedMultiViewObject } from "./demo/multiViewDetection.ts";
 import { FloatingObjectPill, type TransformGizmoMode } from "./viewer/FloatingObjectPill.ts";
 import { BoxEditSession, type BoxEditCaptureView, type BoxEditResult } from "./viewer/BoxEditSession.ts";
 import { collectSelectionCenters, type SelectionCenters } from "./utils/boxEdit.ts";
+import { DiagnosticSession, classifyOwnership, recordObservedLabelChanges, resolveCommitStatus, runDiagnosticCapture } from "./diagnostics/ownershipDiagnostics.ts";
 
 const API_BASE_URL =
   (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/+$/, "") ||
@@ -77,6 +78,63 @@ const BYPASS_TUNNEL_REMINDER =
 // Experimental Gaussian tinting is opt-in; annotation pins stay visible while OBB wireframes are hidden.
 const ENABLE_GAUSSIAN_HIGHLIGHTING =
   (import.meta.env.VITE_ENABLE_GAUSSIAN_HIGHLIGHTING as string | undefined) === "true";
+
+// Dev-only opt-in inspection state. Records are cleared on world changes and capped.
+const diagnosticSession = new DiagnosticSession();
+let diagnosticRunSequence = 0;
+let diagnosticCommitSequence = 0;
+
+function showSplatDiagnosticsDialog(getCurrentLabels: () => unknown): void {
+  let dialog = document.querySelector<HTMLDialogElement>("#splat-diagnostics-dialog");
+  if (!dialog) {
+    dialog = document.createElement("dialog");
+    dialog.id = "splat-diagnostics-dialog";
+    dialog.className = "spatial-diagnostics-dialog spatial-glass";
+    dialog.setAttribute("aria-labelledby", "splat-diagnostics-title");
+    dialog.innerHTML = `
+      <header class="spatial-diagnostics-header">
+        <div>
+          <h2 id="splat-diagnostics-title">Gaussian diagnostics</h2>
+          <p class="spatial-diagnostics-summary"></p>
+        </div>
+        <div class="spatial-diagnostics-actions">
+          <button type="button" data-diagnostics-action="refresh">Refresh</button>
+          <button type="button" data-diagnostics-action="copy">Copy JSON</button>
+          <button type="button" data-diagnostics-action="close" aria-label="Close diagnostics">×</button>
+        </div>
+      </header>
+      <pre class="spatial-diagnostics-output"></pre>`;
+    document.body.append(dialog);
+  }
+
+  const summary = dialog.querySelector<HTMLElement>(".spatial-diagnostics-summary")!;
+  const output = dialog.querySelector<HTMLPreElement>(".spatial-diagnostics-output")!;
+  const render = () => {
+    const data = {
+      trackedSplatIds: diagnosticSession.ids,
+      reports: diagnosticSession.reports,
+      currentLabels: getCurrentLabels(),
+    };
+    const diagnosticSplatIds = diagnosticSession.ids;
+    const splatDiagnosticReports = diagnosticSession.reports;
+    summary.textContent = diagnosticSplatIds.length === 0
+      ? "No splats are being tracked. Set IDs with __sl.setDiagnosticSplatIds([...]) in the DevTools console."
+      : splatDiagnosticReports.length === 0
+        ? `${diagnosticSplatIds.length} splat${diagnosticSplatIds.length === 1 ? "" : "s"} armed. Complete a multi-view annotation to capture a report.`
+        : `${splatDiagnosticReports.length} captured run${splatDiagnosticReports.length === 1 ? "" : "s"} · ${diagnosticSplatIds.length} tracked splat${diagnosticSplatIds.length === 1 ? "" : "s"}`;
+    output.textContent = JSON.stringify(data, null, 2);
+  };
+  const refresh = dialog.querySelector<HTMLButtonElement>('[data-diagnostics-action="refresh"]')!;
+  const copy = dialog.querySelector<HTMLButtonElement>('[data-diagnostics-action="copy"]')!;
+  const close = dialog.querySelector<HTMLButtonElement>('[data-diagnostics-action="close"]')!;
+  refresh.onclick = render;
+  copy.onclick = () => {
+    void navigator.clipboard?.writeText(output.textContent ?? "");
+  };
+  close.onclick = () => dialog?.close();
+  render();
+  if (!dialog.open) dialog.showModal();
+}
 
 function buildAnnotateEndpoint(baseUrl: string): string {
   const normalized = baseUrl.replace(/\/+$/, "");
@@ -591,6 +649,7 @@ export class SplatViewer {
   }
 
   private clearWorldResources(): void {
+    if (import.meta.env.DEV) diagnosticSession.onSceneChange();
     if (this.boxEditAnnotation) this.endBoxEdit(this.boxEditAnnotation, { reopen: false });
     this.clearChatSelection();
     // Dev diagnostics: worlds never share records or visualization objects.
@@ -790,6 +849,8 @@ export class SplatViewer {
     if (this.findManualAnnotation(selected.objectId, selected.label) && !options.replaceManual) return null;
     const splat = this.currentSplat;
     const generation = this.worldGeneration;
+    const diagnosticToken = diagnosticSession.begin();
+    const inspectedIds = import.meta.env.DEV ? diagnosticToken.ids : [];
     const current = () => isCurrent() && generation === this.worldGeneration && splat !== null &&
       splat === this.currentSplat && this.splatLoaded;
     if (!splat || !this.splatLoaded || !current()) return null;
@@ -806,7 +867,10 @@ export class SplatViewer {
       worldGeneration: generation,
       views: buildLifterViewsFromSelection(selected),
       peerObjects: buildPeerLifterViewsFromSelection(selected),
-      options: { consensus: "scored" },
+      options: {
+        consensus: "scored",
+        ...(inspectedIds.length ? { diagnosticSplatIds: inspectedIds } : {}),
+      },
     });
     if (!current()) return null;
 
@@ -823,6 +887,54 @@ export class SplatViewer {
     const multiViewHighlight = usableObb && lift.indices.length > 0
       ? await this.highlightMultiViewSelection(splat, selectionKey, lift.indices, current)
       : null;
+
+    const splatTraces = lift.diagnostics.splatTraces;
+    if (import.meta.env.DEV && diagnosticSession.isCurrent(diagnosticToken) && inspectedIds.length > 0 && splatTraces) {
+      runDiagnosticCapture(() => {
+      const runId = `mv-${++diagnosticRunSequence}`;
+      const owner = multiViewHighlight?.owner ?? this.objectHighlighter;
+      const intendedLabelId = owner?.getLabelForObject(selectionKey) ?? null;
+      const committedLabelId = multiViewHighlight?.labelId ?? null;
+      const commitStatus = resolveCommitStatus(Boolean(multiViewHighlight), Boolean(usableObb), lift.indices.length);
+      const labels = owner ? owner.getLabelsForIndices(splatTraces.map((trace) => trace.splatId)) : [];
+      const ownership = splatTraces.map((trace, i) => {
+        const label = labels[i] ?? { splatId: trace.splatId, labelId: null, objectId: null };
+        const status = classifyOwnership(commitStatus, trace.finalMember, label.labelId, committedLabelId);
+        return { ...label, finalMember: trace.finalMember, intendedLabelId, expectedLabelId: committedLabelId, effectiveCpuLabelId: label.labelId, ownershipStatus: status };
+      });
+      const commitSequence = ++diagnosticCommitSequence;
+      recordObservedLabelChanges(diagnosticSession.reports, ownership, commitSequence);
+      const report = {
+        diagnosticRunId: runId,
+        commitSequence,
+        source: `${this.currentWorldUrl ?? "unknown"}#${generation}:${splat.numSplats}`,
+        targetObjectId: selected.objectId,
+        intendedLabelId,
+        commitStatus,
+        expectedLabelId: committedLabelId,
+        effectiveCpuLabelsReflectGpuUpload: false,
+        splatTraces: splatTraces,
+        ownership,
+        ownershipHistory: [],
+        invalidDiagnosticSplatIds: lift.diagnostics.invalidDiagnosticSplatIds ?? [],
+      };
+      diagnosticSession.push(report);
+      console.table(splatTraces.map((trace) => {
+        const own = ownership.find((entry) => entry.splatId === trace.splatId);
+        return {
+          runId, targetObjectId: selected.objectId, splatId: trace.splatId,
+          foundInSource: trace.foundInSource, stageAGate: trace.preStageB?.stageAGate,
+          reachedStageB: trace.preStageB?.reachedStageB,
+          scoreTarget: trace.stageB?.scoreTarget, scoreBackground: trace.stageB?.scoreBackground,
+          scorePeerMax: trace.stageB?.scorePeerMax, maxScorePeerId: trace.stageB?.maxScorePeerId,
+          rejectingPeerIds: trace.stageB?.rejectingPeerIds,
+          rejectionBucket: trace.stageB?.rejectionBucket, membershipSource: trace.membershipSource,
+          finalMember: trace.finalMember, expectedLabelId: committedLabelId,
+          effectiveCpuLabelId: own?.effectiveCpuLabelId, ownershipStatus: own?.ownershipStatus,
+        };
+      }));
+      }, (error) => console.warn("Gaussian diagnostics capture failed", error));
+    }
 
     let anchor: THREE.Vector3;
     let worldObb: OBB | undefined;
@@ -1052,6 +1164,15 @@ export class SplatViewer {
         onModeChange: (mode) => this.setAnnotationTransformMode(annotation, mode),
         onReset: () => this.resetAnnotationTransform(annotation),
         ...(editableBox ? { onEditBox: () => this.beginBoxEdit(annotation) } : {}),
+        ...(import.meta.env.DEV ? {
+          onDiagnostics: () => showSplatDiagnosticsDialog(() => {
+            const owner = this.objectHighlighter;
+            const ids = owner
+              ? diagnosticSession.ids.filter((id) => Number.isSafeInteger(id) && id >= 0 && id < owner.mask.numSplats)
+              : [];
+            return owner && ids.length ? owner.getLabelsForIndices(ids) : [];
+          }),
+        } : {}),
         onClose: () => {
           annotation.pill?.hide();
           if (this.selectedTransformAnnotation === annotation) this.selectedTransformAnnotation = null;
@@ -2108,6 +2229,18 @@ if (import.meta.env.DEV) {
       return annotation ? viewer.beginBoxEdit(annotation) : false;
     },
     get boxEditSession() { return (viewer as any).boxEditSession; },
+    setDiagnosticSplatIds(ids: readonly number[] | Uint32Array) {
+      if (!Array.isArray(ids) && !(ids instanceof Uint32Array)) throw new TypeError("IDs must be an array or Uint32Array");
+      diagnosticSession.setIds(ids);
+      return { enabled: diagnosticSession.ids.length > 0, requestedCount: diagnosticSession.ids.length };
+    },
+    getSplatDiagnostics() { return structuredClone(diagnosticSession.reports); },
+    inspectDiagnosticLabels() {
+      const owner = (viewer as any).objectHighlighter as GaussianObjectHighlighter | null;
+      const ids = diagnosticSession.ids;
+      return owner && ids.length ? owner.getLabelsForIndices(ids.filter((id) => Number.isSafeInteger(id) && id >= 0 && id < owner.mask.numSplats)) : [];
+    },
+    clearSplatDiagnostics() { diagnosticSession.clear(); },
   };
 }
 

@@ -265,6 +265,43 @@ p {
 .spatial-info-dims { display: flex; align-items: baseline; gap: 7px; margin-bottom: 7px; color: #e2e8f0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .spatial-info-dims-unit { color: #94a3b8; font-family: var(--font-main), sans-serif; font-size: 10px; font-weight: 500; letter-spacing: 0.04em; }
 .spatial-info-desc { display: -webkit-box; margin: 0; overflow: hidden; color: #cbd5e1; font-size: 11.5px; line-height: 1.45; -webkit-box-orient: vertical; -webkit-line-clamp: 4; }
+.spatial-diagnostics-dialog {
+  width: min(960px, calc(100vw - 32px));
+  max-width: none;
+  max-height: min(82vh, 900px);
+  margin: auto;
+  padding: 18px;
+  overflow: hidden;
+  border-radius: 14px;
+}
+.spatial-diagnostics-dialog::backdrop { background: rgba(2, 6, 23, 0.68); backdrop-filter: blur(3px); }
+.spatial-diagnostics-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 12px; }
+.spatial-diagnostics-header h2 { margin: 0; color: #f8fafc; font-size: 16px; font-weight: 650; }
+.spatial-diagnostics-summary { margin: 5px 0 0; color: #94a3b8; font-size: 12px; }
+.spatial-diagnostics-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.spatial-diagnostics-actions button {
+  padding: 6px 9px;
+  color: #e2e8f0;
+  font: 500 12px/1.2 var(--font-main), sans-serif;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 7px;
+  cursor: pointer;
+}
+.spatial-diagnostics-actions button:hover { background: rgba(255, 255, 255, 0.16); }
+.spatial-diagnostics-output {
+  max-height: calc(82vh - 100px);
+  margin: 0;
+  padding: 12px;
+  overflow: auto;
+  color: #dbeafe;
+  font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: rgba(2, 6, 23, 0.58);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 9px;
+}
 
 .annotation-container--chat-selected {
     z-index: 1010;
