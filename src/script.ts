@@ -69,6 +69,12 @@ import { FloatingObjectPill, type TransformGizmoMode } from "./viewer/FloatingOb
 import { BoxEditSession, type BoxEditCaptureView, type BoxEditResult } from "./viewer/BoxEditSession.ts";
 import { collectSelectionCenters, type SelectionCenters } from "./utils/boxEdit.ts";
 import { DiagnosticSession, classifyOwnership, recordObservedLabelChanges, resolveCommitStatus, runDiagnosticCapture } from "./diagnostics/ownershipDiagnostics.ts";
+import {
+  inspectGaussianMembership,
+  sampleGaussianCandidates,
+  type GaussianCandidateOptions,
+  type MembershipInspectionOptions,
+} from "./diagnostics/sceneInvestigation.ts";
 
 const API_BASE_URL =
   (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/+$/, "") ||
@@ -2162,6 +2168,12 @@ void loadWorld(initialURL).catch((error) => console.error("Initial world load fa
 
 // DEV-only deterministic detection seam; no Gemini request is made by inject().
 if (import.meta.env.DEV) {
+  const investigationViewer = viewer as unknown as {
+    readonly currentSplat: SplatMesh | null;
+    readonly splatLoaded: boolean;
+    readonly objectHighlighter: GaussianObjectHighlighter | null;
+    readonly annotations: readonly ViewerAnnotation[];
+  };
   (window as any).__sl = {
     viewer,
     THREE,
@@ -2229,6 +2241,21 @@ if (import.meta.env.DEV) {
       return annotation ? viewer.beginBoxEdit(annotation) : false;
     },
     get boxEditSession() { return (viewer as any).boxEditSession; },
+    inspectGaussianMembership(objectId: string, options?: MembershipInspectionOptions) {
+      return inspectGaussianMembership(investigationViewer.objectHighlighter, objectId, options);
+    },
+    getInvestigationObb(objectId: string) {
+      const annotation = investigationViewer.annotations.find((entry) => entry.sourceObjectId === objectId);
+      if (!annotation || annotation.manualBox) return null;
+      // Translations/rotations update worldObb, while initialObb is the original fit.
+      // Fitted annotations without a commit have no transform and only store worldObb.
+      const fitted = annotation.initialObb ?? annotation.worldObb;
+      return fitted ? new OBB(fitted) : null;
+    },
+    sampleGaussianCandidates(objectId: string, worldObb: OBB, options: GaussianCandidateOptions) {
+      const { currentSplat, splatLoaded, objectHighlighter } = investigationViewer;
+      return sampleGaussianCandidates(splatLoaded ? currentSplat : null, objectHighlighter, objectId, worldObb, options);
+    },
     setDiagnosticSplatIds(ids: readonly number[] | Uint32Array) {
       if (!Array.isArray(ids) && !(ids instanceof Uint32Array)) throw new TypeError("IDs must be an array or Uint32Array");
       diagnosticSession.setIds(ids);
