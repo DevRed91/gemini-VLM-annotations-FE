@@ -1169,6 +1169,13 @@ export class SplatViewer {
       annotation.pill = new FloatingObjectPill(document.body, {
         onModeChange: (mode) => this.setAnnotationTransformMode(annotation, mode),
         onReset: () => this.resetAnnotationTransform(annotation),
+        onToggleHighlight: () => {
+          const owner = annotation.selectionOwner;
+          const id = annotation.transformObjectId;
+          if (!owner || !id) return true;
+          const visible = !owner.isHighlightVisible(id);
+          return owner.setHighlightVisible(id, visible) ? visible : owner.isHighlightVisible(id);
+        },
         ...(editableBox ? { onEditBox: () => this.beginBoxEdit(annotation) } : {}),
         ...(import.meta.env.DEV ? {
           onDiagnostics: () => showSplatDiagnosticsDialog(() => {
@@ -1296,7 +1303,12 @@ export class SplatViewer {
       label: annotation.label ?? "",
       dimensionsMeters: [obb.size.x, obb.size.y, obb.size.z],
       description: annotation.description,
-    }, { mode: "translate", dirty: annotation.transformDirty });
+    }, {
+      mode: "translate",
+      dirty: annotation.transformDirty,
+      highlightVisible: annotation.selectionOwner && annotation.transformObjectId
+        ? annotation.selectionOwner.isHighlightVisible(annotation.transformObjectId) : true,
+    });
   }
 
   /**

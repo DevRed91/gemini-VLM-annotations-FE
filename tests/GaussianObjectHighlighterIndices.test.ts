@@ -24,6 +24,38 @@ function assertLabelMatrix(highlighter: { mask: { transformTexture: THREE.DataTe
 }
 
 describe("GaussianObjectHighlighter.selectIndices", () => {
+  test("highlight toggle preserves membership, tint, transforms and other labels", async () => {
+    const { highlighter } = await make();
+    const a = (await highlighter.selectIndices("chair", [1, 2], { tinted: false }))!;
+    const b = (await highlighter.selectIndices("table", [3]))!;
+    const delta = new THREE.Matrix4().makeTranslation(1, 2, 3);
+    highlighter.setTransform("chair", delta);
+    const uploads = highlighter.mask.uploadSubmissions;
+    assert.equal(highlighter.setHighlightVisible("chair", false), true);
+    assert.equal(highlighter.isHighlightVisible("chair"), false);
+    assert.equal(highlighter.isHighlightVisible("table"), true);
+    assert.equal(highlighter.mask.isLabelTinted(b.labelId), true);
+    assert.equal(highlighter.setHighlightVisible("table", false), true);
+    assert.equal(highlighter.mask.isLabelTinted(b.labelId), true);
+    assert.equal(highlighter.setHighlightVisible("table", true), true);
+    assert.equal(highlighter.mask.isLabelTinted(b.labelId), true);
+    assert.equal(highlighter.mask.getLabelAt(2), a.labelId);
+    assert.equal(highlighter.mask.getLabelAt(3), b.labelId);
+    assert.equal(highlighter.mask.isLabelTinted(a.labelId), false);
+    assert.deepEqual(highlighter.getTransform("chair")!.elements, delta.elements);
+    assert.equal(highlighter.mask.uploadSubmissions, uploads);
+    const palette = highlighter.mask.paletteTexture.image.data as Uint8Array;
+    assert.equal(palette[(256 + a.labelId) * 4], 0);
+    assert.equal(highlighter.setHighlightVisible("chair", true), true);
+    assert.equal(palette[(256 + a.labelId) * 4], 255);
+    assert.equal(highlighter.setHighlightVisible("missing", false), false);
+    highlighter.setHighlightVisible("chair", false);
+    await highlighter.clear(a.labelId);
+    await highlighter.selectIndices("chair", [4]);
+    assert.equal(highlighter.isHighlightVisible("chair"), true);
+    highlighter.dispose();
+  });
+
   test("writes exact indices, deduplicated and sorted, and reports what it dropped", async () => {
     const { highlighter } = await make();
     const result = await highlighter.selectIndices("sofa", [7, 3, 3, 5, 99, -1, 2.5, 7]);

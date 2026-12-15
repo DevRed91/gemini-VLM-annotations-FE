@@ -344,6 +344,19 @@ export class GaussianObjectHighlighter {
     return this.labelByObjectId.get(objectId);
   }
 
+  isHighlightVisible(objectId: string): boolean {
+    const label = this.labelByObjectId.get(objectId);
+    return label !== undefined && this.indexSelections.has(label) && this.mask.isLabelHighlightVisible(label);
+  }
+
+  /** Toggle the shader highlight for this selection. */
+  setHighlightVisible(objectId: string, visible: boolean): boolean {
+    const label = this.labelByObjectId.get(objectId);
+    if (this.disposed || label === undefined || !this.indexSelections.has(label)) return false;
+    this.mask.setLabelHighlightVisible(label, visible);
+    return true;
+  }
+
   /** Read current CPU R8UI labels. Invalid storage indices throw; duplicates are preserved. */
   getLabelsForIndices(indices: readonly number[] | Uint32Array): GaussianLabelInspection[] {
     if (!indices || !Number.isSafeInteger(indices.length) || indices.length < 0) {

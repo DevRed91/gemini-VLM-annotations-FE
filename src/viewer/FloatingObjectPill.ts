@@ -12,6 +12,8 @@ export interface FloatingObjectPillCallbacks {
   onModeChange: (mode: TransformGizmoMode) => void;
   onReset: () => void;
   onClose: () => void;
+  /** Toggle the shader highlight and return its new visibility. */
+  onToggleHighlight?: () => boolean;
   /** Opens manual box editing. Omit when the annotation has no editable box. */
   onEditBox?: () => void;
   /** Opens opt-in Gaussian diagnostics. Omit outside development builds. */
@@ -24,6 +26,8 @@ const ICONS = {
   reset: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>',
   editBox: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="1"/><path d="M3 5h4M3 19h4M17 5h4M17 19h4M5 3v4M19 3v4M5 17v4M19 17v4"/></svg>',
   info: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg>',
+  visible: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>',
+  hidden: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 3 18 18M10.5 5.1 12 5c6.5 0 10 7 10 7a19 19 0 0 1-3.5 4.3M6.2 6.8A20 20 0 0 0 2 12s3.5 7 10 7c1.3 0 2.5-.3 3.6-.8M10 10a3 3 0 0 0 4 4"/></svg>',
   diagnostics: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19V5M4 19h16"/><path d="m7 15 4-4 3 2 5-7"/><circle cx="7" cy="15" r=".7"/><circle cx="11" cy="11" r=".7"/><circle cx="14" cy="13" r=".7"/><circle cx="19" cy="6" r=".7"/></svg>',
   close: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>',
 } as const;
@@ -51,6 +55,7 @@ export class FloatingObjectPill {
   private readonly resetBtn: HTMLButtonElement;
   private readonly editBtn: HTMLButtonElement;
   private readonly infoBtn: HTMLButtonElement;
+  private readonly visibilityBtn: HTMLButtonElement;
   private readonly diagnosticsBtn: HTMLButtonElement;
   private readonly closeBtn: HTMLButtonElement;
   private readonly callbacks: FloatingObjectPillCallbacks;
@@ -59,6 +64,7 @@ export class FloatingObjectPill {
   private infoOpen = false;
   private mode: TransformGizmoMode = null;
   private dirty = false;
+  private highlightVisible = true;
 
   constructor(container: HTMLElement, callbacks: FloatingObjectPillCallbacks) {
     this.callbacks = callbacks;
@@ -101,6 +107,8 @@ export class FloatingObjectPill {
     this.editBtn = makeButton("edit-box", "Edit box (E)", "Edit box", ICONS.editBox);
     this.editBtn.hidden = !callbacks.onEditBox;
     this.infoBtn = makeButton("info", "Details (I)", "Object details", ICONS.info);
+    this.visibilityBtn = makeButton("visibility", "Hide highlight", "Hide highlight", ICONS.visible);
+    this.visibilityBtn.hidden = !callbacks.onToggleHighlight;
     this.diagnosticsBtn = makeButton("diagnostics", "Gaussian diagnostics", "Gaussian diagnostics", ICONS.diagnostics);
     this.diagnosticsBtn.hidden = !callbacks.onDiagnostics;
     this.closeBtn = makeButton("close", "Close (Esc)", "Close object controls", ICONS.close);
@@ -108,7 +116,8 @@ export class FloatingObjectPill {
     const divider = document.createElement("div");
     divider.className = "spatial-pill-divider";
     divider.setAttribute("aria-hidden", "true");
-    bar.append(this.moveBtn, this.rotateBtn, this.resetBtn, this.editBtn, this.infoBtn, this.diagnosticsBtn, divider, this.closeBtn);
+
+    bar.append(this.moveBtn, this.rotateBtn, this.resetBtn, this.editBtn, this.visibilityBtn, this.infoBtn, this.diagnosticsBtn, divider, this.closeBtn);
 
     const stem = document.createElement("div");
     stem.className = "spatial-pill-stem";
@@ -120,7 +129,7 @@ export class FloatingObjectPill {
     this.syncUI();
   }
 
-  show(info: SelectedObjectInfo, options: { mode?: TransformGizmoMode; dirty?: boolean } = {}): void {
+  show(info: SelectedObjectInfo, options: { mode?: TransformGizmoMode; dirty?: boolean; highlightVisible?: boolean } = {}): void {
     const [width, height, depth] = info.dimensionsMeters;
     this.nameEl.textContent = info.label;
     this.dimsEl.textContent = `${width.toFixed(2)}m × ${height.toFixed(2)}m × ${depth.toFixed(2)}m`;
@@ -130,6 +139,7 @@ export class FloatingObjectPill {
     this.infoOpen = false;
     this.mode = options.mode ?? "translate";
     this.dirty = options.dirty ?? false;
+    this.highlightVisible = options.highlightVisible ?? true;
     this.root.dataset.hidden = "false";
     this.syncUI();
   }
@@ -189,6 +199,11 @@ export class FloatingObjectPill {
       this.infoOpen = !this.infoOpen;
       this.syncUI();
     });
+    this.visibilityBtn.addEventListener("click", () => {
+      if (!this.callbacks.onToggleHighlight) return;
+      this.highlightVisible = this.callbacks.onToggleHighlight();
+      this.syncUI();
+    });
     this.diagnosticsBtn.addEventListener("click", () => this.callbacks.onDiagnostics?.());
     this.closeBtn.addEventListener("click", () => this.callbacks.onClose());
     window.addEventListener("keydown", this.handleKeyDown);
@@ -204,6 +219,10 @@ export class FloatingObjectPill {
     this.moveBtn.dataset.active = String(this.mode === "translate");
     this.rotateBtn.dataset.active = String(this.mode === "rotate");
     this.infoBtn.dataset.active = String(this.infoOpen);
+    const visibilityLabel = this.highlightVisible ? "Hide highlight" : "Unhide highlight";
+    this.visibilityBtn.innerHTML = this.highlightVisible ? ICONS.visible : ICONS.hidden;
+    this.visibilityBtn.dataset.tooltip = visibilityLabel;
+    this.visibilityBtn.setAttribute("aria-label", visibilityLabel);
     this.resetBtn.disabled = !this.dirty;
     this.stack.dataset.infoOpen = String(this.infoOpen);
   }

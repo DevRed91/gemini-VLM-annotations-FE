@@ -155,8 +155,10 @@ export class GaussianMaskManager {
     this.texture.unpackAlignment = 1;
     this.texture.needsUpdate = true;
 
-    this.paletteData = new Uint8Array(PALETTE_SIZE * 4);
+    // Row zero stores tint. Row one enables the highlight independently of tint configuration.
+    this.paletteData = new Uint8Array(PALETTE_SIZE * 4 * 2);
     for (let label = 1; label < PALETTE_SIZE; label++) {
+      this.paletteData[(PALETTE_SIZE + label) * 4] = 255;
       this.paletteData.set([
         ...colorBytes(defaultGaussianMaskColor(label)),
         this.defaultTinted ? 255 : 0,
@@ -165,7 +167,7 @@ export class GaussianMaskManager {
     this.paletteTexture = new THREE.DataTexture(
       this.paletteData,
       PALETTE_SIZE,
-      1,
+      2,
       THREE.RGBAFormat,
       THREE.UnsignedByteType,
     );
@@ -214,8 +216,9 @@ export class GaussianMaskManager {
           if (gmLabel > 0u) {
             vec4 gmColor = texelFetch(
               ${inputs.palette}, ivec2(int(gmLabel), 0), 0);
+            float gmHighlight = texelFetch(${inputs.palette}, ivec2(int(gmLabel), 1), 0).r;
             ${outputs.gsplat}.rgba.rgb = mix(
-              ${inputs.gsplat}.rgba.rgb, gmColor.rgb, ${inputs.strength} * gmColor.a);
+              ${inputs.gsplat}.rgba.rgb, gmColor.rgb, ${inputs.strength} * gmColor.a * gmHighlight);
 
             mat4 gmDeltaMatrix = mat4(
               texelFetch(${inputs.transforms}, ivec2(int(gmLabel), 0), 0),
@@ -342,6 +345,24 @@ export class GaussianMaskManager {
   isLabelTinted(label: number): boolean {
     validateLabel(label);
     return this.paletteData[label * 4 + 3] > 0;
+  }
+
+  isLabelHighlightVisible(label: number): boolean {
+    validateLabel(label);
+    return this.paletteData[(PALETTE_SIZE + label) * 4] !== 0;
+  }
+
+  /** Toggle the shader tint while retaining splat opacity, membership and transforms. */
+  setLabelHighlightVisible(label: number, visible: boolean): void {
+    this.assertActive();
+    validateLabel(label);
+    const offset = (PALETTE_SIZE + label) * 4;
+    const value = visible ? 255 : 0;
+    if (this.paletteData[offset] === value) return;
+    this.paletteData[offset] = value;
+    this.paletteTexture.needsUpdate = true;
+    this.paletteSubmissions++;
+    this.splat.updateVersion();
   }
 
   setLabelColor(label: number, color: GaussianMaskColor): void {
@@ -483,6 +504,7 @@ export class GaussianMaskManager {
     this.assertActive();
     validateLabel(label);
     this.clearLabelTransform(label);
+    this.setLabelHighlightVisible(label, true);
     const rewriteStart = performance.now();
     const previous = this.memberships.get(label);
     if (!previous) return this.finishUpdate(rewriteStart, 0, {});
@@ -527,6 +549,8 @@ export class GaussianMaskManager {
       for (const id of membership.indices) affected.add(id);
     }
     this.memberships.clear();
+    for (let label = 1; label < PALETTE_SIZE; label++) this.paletteData[(PALETTE_SIZE + label) * 4] = 255;
+    this.paletteTexture.needsUpdate = true;
     this.resetTransformData();
     this.transformTexture.needsUpdate = true;
     const changedBytes = this.recomputeAffected(affected);
