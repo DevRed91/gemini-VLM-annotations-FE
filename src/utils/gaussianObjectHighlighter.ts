@@ -81,6 +81,8 @@ export interface GaussianLabelInspection {
 
 export type GuardedIndexUpdateResult =
   | { status: "committed"; selectedIds: Uint32Array; mask: GaussianMaskUpdate }
+  | { status: "empty-selection"; selectedIds: Uint32Array }
+  | { status: "no-effective-selection"; selectedIds: Uint32Array }
   | { status: "stale-selection"; selectedIds: Uint32Array }
   | { status: "peer-claimed"; selectedIds: Uint32Array; conflictingIds: Uint32Array };
 
@@ -284,6 +286,7 @@ export class GaussianObjectHighlighter {
     expectedCurrentIds: Uint32Array,
     addedIds: Uint32Array,
     isCurrent: () => boolean = () => true,
+    options: { requireNonEmpty?: boolean; requireEffectiveMembership?: boolean } = {},
   ): Promise<GuardedIndexUpdateResult | null> {
     if (this.disposed) return Promise.resolve(null);
     const label = this.labelByObjectId.get(objectId);
@@ -317,6 +320,12 @@ export class GaussianObjectHighlighter {
       const current = this.indexSelections.get(label);
       if (!current || !equalIndices(current.selectedIds, expectedIds)) {
         return { status: "stale-selection", selectedIds: current?.selectedIds.slice() ?? new Uint32Array(0) };
+      }
+      if (options.requireNonEmpty && nextIds.length === 0) {
+        return { status: "empty-selection", selectedIds: current.selectedIds.slice() };
+      }
+      if (options.requireEffectiveMembership && !nextIds.some((id) => this.mask.getLabelAt(id) === label)) {
+        return { status: "no-effective-selection", selectedIds: current.selectedIds.slice() };
       }
 
       const conflicts = additions.filter((id) => this.mask.getClaimingLabels(id).some((claim) => claim !== label));
@@ -355,6 +364,14 @@ export class GaussianObjectHighlighter {
     if (this.disposed || label === undefined || !this.indexSelections.has(label)) return false;
     this.mask.setLabelHighlightVisible(label, visible);
     return true;
+  }
+
+  /** Copy the transform used for one direct-index selection. */
+  getTransform(objectId: string): Matrix4 | undefined {
+    const label = this.labelByObjectId.get(objectId);
+    return label === undefined || !this.indexSelections.has(label)
+      ? undefined
+      : this.mask.getLabelTransform(label);
   }
 
   /** Read current CPU R8UI labels. Invalid storage indices throw; duplicates are preserved. */

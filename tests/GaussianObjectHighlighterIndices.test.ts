@@ -163,6 +163,108 @@ describe("GaussianObjectHighlighter.selectIndices", () => {
     highlighter.dispose();
   });
 
+  test("guarded subtract rejects an empty complete membership and returns a detached transform snapshot", async () => {
+    const { highlighter } = await make();
+    const selected = await highlighter.selectIndices("bin", [1, 2], { tinted: false });
+    assert.ok(selected);
+    const matrix = new THREE.Matrix4().compose(
+      new THREE.Vector3(1, 2, 3), new THREE.Quaternion().setFromEuler(new THREE.Euler(0.1, 0.4, 0.2)),
+      new THREE.Vector3(1, 1, 1),
+    );
+    highlighter.setTransform("bin", matrix);
+    const snapshot = highlighter.getTransform("bin")!;
+    snapshot.identity();
+    highlighter.getTransform("bin")!.elements.forEach((value, index) => {
+      assert.ok(Math.abs(value - matrix.elements[index]) < 1e-6);
+    });
+
+    const beforeUploads = highlighter.mask.uploadSubmissions;
+    const result = await highlighter.updateIndicesPreservingOwnership(
+      "bin", new Uint32Array(0), highlighter.getIndexSelection("bin")!.selectedIds, new Uint32Array(0), () => true, { requireNonEmpty: true },
+    );
+    assert.equal(result?.status, "empty-selection");
+    assert.deepEqual(Array.from(highlighter.getIndexSelection("bin")!.selectedIds), [1, 2]);
+    assert.equal(highlighter.mask.getLabelAt(1), selected.labelId);
+    assert.equal(highlighter.mask.uploadSubmissions, beforeUploads, "empty prevention does not upload the ownership texture");
+    highlighter.dispose();
+  });
+
+  test("guarded subtract preserves peer claims, reveals a peer owner, and keeps the removed label transform", async () => {
+    const { highlighter } = await make();
+    const a = (await highlighter.selectIndices("metal-bin", [1, 2, 3], { tinted: false }))!;
+    const b = (await highlighter.selectIndices("black-bin", [2, 4], { tinted: false }))!;
+    const delta = new THREE.Matrix4().makeTranslation(0.5, 0, 0);
+    highlighter.setTransform("metal-bin", delta);
+    const claimsBefore = highlighter.mask.getClaimingLabels(2);
+
+    const result = await highlighter.updateIndicesPreservingOwnership(
+      "metal-bin", Uint32Array.from([1, 3]), highlighter.getIndexSelection("metal-bin")!.selectedIds, new Uint32Array(0), () => true,
+      { requireNonEmpty: true },
+    );
+    assert.equal(result?.status, "committed");
+    if (result?.status !== "committed") return;
+    assert.deepEqual(Array.from(result.selectedIds), [1, 3]);
+    assert.notDeepEqual(highlighter.mask.getClaimingLabels(2), claimsBefore, "the removed membership claim is gone");
+    assert.deepEqual(highlighter.mask.getClaimingLabels(2), [b.labelId]);
+    assert.equal(highlighter.mask.getLabelAt(2), b.labelId, "the remaining peer becomes effective");
+    assert.deepEqual(highlighter.mask.getLabelTransform(a.labelId).elements, delta.elements);
+    assert.deepEqual(Array.from(highlighter.getIndexSelection("metal-bin")!.selectedIds), [1, 3]);
+    highlighter.dispose();
+  });
+
+  test("subtracting a different Gaussian preserves a non-winning claim and its precedence", async () => {
+    const { highlighter } = await make();
+    await highlighter.selectIndices("a", [1, 2, 3], { tinted: false });
+    const b = (await highlighter.selectIndices("b", [2], { tinted: false }))!;
+    const before = highlighter.mask.getClaimingLabels(2);
+    const result = await highlighter.updateIndicesPreservingOwnership(
+      "a", Uint32Array.from([1, 2]), highlighter.getIndexSelection("a")!.selectedIds, new Uint32Array(0), () => true,
+      { requireNonEmpty: true },
+    );
+    assert.equal(result?.status, "committed");
+    assert.deepEqual(highlighter.mask.getClaimingLabels(2), before);
+    assert.equal(highlighter.mask.getLabelAt(2), b.labelId);
+    assert.deepEqual(Array.from(highlighter.getIndexSelection("a")!.selectedIds), [1, 2]);
+    highlighter.dispose();
+  });
+
+  test("guarded subtract blocks a non-empty result with zero effective ownership", async () => {
+    const { highlighter } = await make();
+    await highlighter.selectIndices("a", [1, 2, 3], { tinted: false });
+    const peer = (await highlighter.selectIndices("peer", [1, 3], { tinted: false }))!;
+    const before = highlighter.getIndexSelection("a")!.selectedIds;
+    const result = await highlighter.updateIndicesPreservingOwnership(
+      "a", Uint32Array.from([1, 3]), before, new Uint32Array(0), () => true,
+      { requireNonEmpty: true, requireEffectiveMembership: true },
+    );
+    assert.equal(result?.status, "no-effective-selection");
+    assert.deepEqual(Array.from(highlighter.getIndexSelection("a")!.selectedIds), [1, 2, 3]);
+    assert.equal(highlighter.mask.getLabelAt(1), peer.labelId);
+    highlighter.dispose();
+  });
+
+  test("effective-ownership and transform snapshots reject a stale guarded subtract before mutation", async () => {
+    const { highlighter } = await make();
+    const a = (await highlighter.selectIndices("a", [1, 2], { tinted: false }))!;
+    const expected = highlighter.getIndexSelection("a")!.selectedIds;
+    const baselineDelta = highlighter.getTransform("a")!;
+    const effectiveAtStart = Uint32Array.from(Array.from(expected).filter((id) => highlighter.mask.getLabelAt(id) === a.labelId));
+    await highlighter.selectIndices("peer", [2], { tinted: false });
+    const stillCurrent = () => {
+      const currentDelta = highlighter.getTransform("a");
+      if (!currentDelta || !currentDelta.elements.every((value, index) => Math.abs(value - baselineDelta.elements[index]) < 1e-6)) return false;
+      const nowEffective = Uint32Array.from(Array.from(expected).filter((id) => highlighter.mask.getLabelAt(id) === a.labelId));
+      return nowEffective.length === effectiveAtStart.length && nowEffective.every((id, index) => id === effectiveAtStart[index]);
+    };
+    const result = await highlighter.updateIndicesPreservingOwnership(
+      "a", Uint32Array.from([1]), expected, new Uint32Array(0), stillCurrent, { requireNonEmpty: true },
+    );
+    assert.equal(result, null);
+    assert.deepEqual(Array.from(highlighter.getIndexSelection("a")!.selectedIds), [1, 2]);
+    assert.equal(highlighter.mask.getLabelAt(2), highlighter.getLabelForObject("peer"));
+    highlighter.dispose();
+  });
+
   test("a cancelled guarded commit does not change membership", async () => {
     const { highlighter } = await make();
     const a = (await highlighter.selectIndices("sofa", [1, 2]))!;

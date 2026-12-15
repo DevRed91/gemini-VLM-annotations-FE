@@ -16,6 +16,10 @@ export interface FloatingObjectPillCallbacks {
   onToggleHighlight?: () => boolean;
   /** Opens manual box editing. Omit when the annotation has no editable box. */
   onEditBox?: () => void;
+  /** Opens the non-destructive subtract brush. */
+  onSubtractBrush?: () => void;
+  /** Opens the non-destructive addition brush. */
+  onAddBrush?: () => void;
   /** Opens opt-in Gaussian diagnostics. Omit outside development builds. */
   onDiagnostics?: () => void;
 }
@@ -54,6 +58,8 @@ export class FloatingObjectPill {
   private readonly rotateBtn: HTMLButtonElement;
   private readonly resetBtn: HTMLButtonElement;
   private readonly editBtn: HTMLButtonElement;
+  private readonly brushBtn: HTMLButtonElement;
+  private readonly addBrushBtn: HTMLButtonElement;
   private readonly infoBtn: HTMLButtonElement;
   private readonly visibilityBtn: HTMLButtonElement;
   private readonly diagnosticsBtn: HTMLButtonElement;
@@ -106,6 +112,10 @@ export class FloatingObjectPill {
     this.resetBtn = makeButton("reset", "Reset transform", "Reset transform", ICONS.reset);
     this.editBtn = makeButton("edit-box", "Edit box (E)", "Edit box", ICONS.editBox);
     this.editBtn.hidden = !callbacks.onEditBox;
+    this.brushBtn = makeButton("subtract-brush", "Subtract brush (B)", "Subtract brush", '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6"/><path d="m14.5 14.5 5 5M7 10h6"/></svg>');
+    this.brushBtn.hidden = !callbacks.onSubtractBrush;
+    this.addBrushBtn = makeButton("add-brush", "Add Gaussians (A)", "Add Gaussians", '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6"/><path d="m14.5 14.5 5 5M10 7v6M7 10h6"/></svg>');
+    this.addBrushBtn.hidden = !callbacks.onAddBrush;
     this.infoBtn = makeButton("info", "Details (I)", "Object details", ICONS.info);
     this.visibilityBtn = makeButton("visibility", "Hide highlight", "Hide highlight", ICONS.visible);
     this.visibilityBtn.hidden = !callbacks.onToggleHighlight;
@@ -116,8 +126,7 @@ export class FloatingObjectPill {
     const divider = document.createElement("div");
     divider.className = "spatial-pill-divider";
     divider.setAttribute("aria-hidden", "true");
-
-    bar.append(this.moveBtn, this.rotateBtn, this.resetBtn, this.editBtn, this.visibilityBtn, this.infoBtn, this.diagnosticsBtn, divider, this.closeBtn);
+    bar.append(this.moveBtn, this.rotateBtn, this.resetBtn, this.editBtn, this.brushBtn, this.addBrushBtn, this.visibilityBtn, this.infoBtn, this.diagnosticsBtn, divider, this.closeBtn);
 
     const stem = document.createElement("div");
     stem.className = "spatial-pill-stem";
@@ -195,6 +204,8 @@ export class FloatingObjectPill {
       if (this.dirty) this.callbacks.onReset();
     });
     this.editBtn.addEventListener("click", () => this.callbacks.onEditBox?.());
+    this.brushBtn.addEventListener("click", () => this.callbacks.onSubtractBrush?.());
+    this.addBrushBtn.addEventListener("click", () => this.callbacks.onAddBrush?.());
     this.infoBtn.addEventListener("click", () => {
       this.infoOpen = !this.infoOpen;
       this.syncUI();
@@ -224,6 +235,7 @@ export class FloatingObjectPill {
     this.visibilityBtn.dataset.tooltip = visibilityLabel;
     this.visibilityBtn.setAttribute("aria-label", visibilityLabel);
     this.resetBtn.disabled = !this.dirty;
+    this.addBrushBtn.disabled = this.dirty;
     this.stack.dataset.infoOpen = String(this.infoOpen);
   }
 
@@ -240,6 +252,12 @@ export class FloatingObjectPill {
     } else if (key === "e" && this.callbacks.onEditBox) {
       event.preventDefault();
       this.callbacks.onEditBox();
+    } else if (key === "b" && this.callbacks.onSubtractBrush) {
+      event.preventDefault();
+      this.callbacks.onSubtractBrush();
+    } else if (key === "a" && this.callbacks.onAddBrush) {
+      event.preventDefault();
+      this.callbacks.onAddBrush();
     } else if (key === "i") {
       event.preventDefault();
       this.infoOpen = !this.infoOpen;

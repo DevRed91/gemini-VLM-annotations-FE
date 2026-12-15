@@ -238,6 +238,17 @@ describe("selection classification", () => {
 });
 
 describe("manual expansion membership", () => {
+  test("addition opacity policy accepts every finite positive opacity and rejects zero", async () => {
+    const splat = new SplatMesh([
+      { center: [1, 0.5, 2], opacity: 0 },
+      { center: [1, 0.5, 2], opacity: 0.000001 },
+      { center: [1, 0.5, 2], opacity: 0.05 },
+    ]);
+    const result = await liftCluster(splat as never, sofa(), { margin: 0, minOpacity: Number.MIN_VALUE });
+    assert.deepEqual(Array.from(result.indices), [1, 2]);
+    assert.equal(result.diagnostics.opacityRejected, 1);
+  });
+
   test("scans only the newly enclosed volume in world space with the requested opacity threshold", async () => {
     const splat = new SplatMesh([
       { center: [0.5, 0.5, 2] }, // already inside the starting box

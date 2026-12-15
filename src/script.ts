@@ -68,6 +68,9 @@ import type { SelectedMultiViewObject } from "./demo/multiViewDetection.ts";
 import { FloatingObjectPill, type TransformGizmoMode } from "./viewer/FloatingObjectPill.ts";
 import { BoxEditSession, type BoxEditCaptureView, type BoxEditResult } from "./viewer/BoxEditSession.ts";
 import { collectSelectionCenters, type SelectionCenters } from "./utils/boxEdit.ts";
+import { collectBrushLocalCenters } from "./utils/subtractBrush.ts";
+import { SubtractBrushSession, type AdditionBrushApplyResult, type SubtractBrushApplyResult } from "./viewer/SubtractBrushSession.ts";
+import { filterAdditionBrushCandidates } from "./utils/additionBrush.ts";
 import { DiagnosticSession, classifyOwnership, recordObservedLabelChanges, resolveCommitStatus, runDiagnosticCapture } from "./diagnostics/ownershipDiagnostics.ts";
 import {
   inspectGaussianMembership,
@@ -248,6 +251,8 @@ export class SplatViewer {
   private worldGeneration = 0;
   private annotationSequence = 0;
   private boxEditSession: BoxEditSession | null = null;
+  private brushSession: SubtractBrushSession | null = null;
+  private brushAnnotation: ViewerAnnotation | null = null;
   private boxEditAnnotation: ViewerAnnotation | null = null;
   private boxEditApplying = false;
   /**
@@ -368,6 +373,7 @@ export class SplatViewer {
   private setupEventListeners() {
     window.addEventListener("resize", () => this.onWindowResize());
     window.addEventListener("keydown", (event) => {
+      if (this.brushSession) return;
       if (event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
       const target = event.target;
       const typing = target instanceof HTMLElement &&
@@ -413,9 +419,10 @@ export class SplatViewer {
         this.animateT.value = 0;
       }
 
-      if (!this.activeTransformAnnotation) this.updateMobileControls(deltaTime, MOVE_SPEED);
+      if (!this.activeTransformAnnotation && !this.brushSession) this.updateMobileControls(deltaTime, MOVE_SPEED);
       this.updateAnnotationLabels();
       this.boxEditSession?.update();
+      this.brushSession?.update();
       this.renderer.render(this.scene, this.camera);
     });
   }
@@ -423,7 +430,7 @@ export class SplatViewer {
   private setupClickInteraction() {
     this.renderer.domElement.addEventListener("click", (e) => {
       // Only trigger if a specific tool is active (optional)
-      if (!this.isSelecting || this.boxEditSession) return;
+      if (!this.isSelecting || this.boxEditSession || this.brushSession) return;
 
       const rect = this.renderer.domElement.getBoundingClientRect();
       const x = (e.clientX - rect.left) / rect.width;
@@ -616,6 +623,7 @@ export class SplatViewer {
     options: { removeMetadata?: boolean } = {},
   ): void {
     if (this.boxEditAnnotation === annotation) this.endBoxEdit(annotation, { reopen: false });
+    if (this.brushAnnotation === annotation) this.endBrush(annotation, { reopen: false });
     this.stopAnnotationTransform(annotation);
     if (this.selectedTransformAnnotation === annotation) this.selectedTransformAnnotation = null;
     const removeMetadata = options.removeMetadata ?? true;
@@ -657,6 +665,7 @@ export class SplatViewer {
   private clearWorldResources(): void {
     if (import.meta.env.DEV) diagnosticSession.onSceneChange();
     if (this.boxEditAnnotation) this.endBoxEdit(this.boxEditAnnotation, { reopen: false });
+    if (this.brushAnnotation) this.endBrush(this.brushAnnotation, { reopen: false });
     this.clearChatSelection();
     // Dev diagnostics: worlds never share records or visualization objects.
     this.annotationDiagnostics?.clear();
@@ -1170,13 +1179,16 @@ export class SplatViewer {
         onModeChange: (mode) => this.setAnnotationTransformMode(annotation, mode),
         onReset: () => this.resetAnnotationTransform(annotation),
         onToggleHighlight: () => {
-          const owner = annotation.selectionOwner;
-          const id = annotation.transformObjectId;
-          if (!owner || !id) return true;
+          const owner = annotation.selectionOwner!;
+          const id = annotation.transformObjectId!;
           const visible = !owner.isHighlightVisible(id);
           return owner.setHighlightVisible(id, visible) ? visible : owner.isHighlightVisible(id);
         },
         ...(editableBox ? { onEditBox: () => this.beginBoxEdit(annotation) } : {}),
+        ...(annotation.selectionOwner && annotation.transformObjectId ? {
+          onSubtractBrush: () => this.beginSubtractBrush(annotation),
+          onAddBrush: () => this.beginAddBrush(annotation),
+        } : {}),
         ...(import.meta.env.DEV ? {
           onDiagnostics: () => showSplatDiagnosticsDialog(() => {
             const owner = this.objectHighlighter;
@@ -1195,6 +1207,7 @@ export class SplatViewer {
     }
     const toggleCard = (event: MouseEvent) => {
       event.stopPropagation();
+      if (this.brushSession) return;
       if (canMove) {
         const pill = annotation.pill;
         if (!pill) return;
@@ -1311,6 +1324,320 @@ export class SplatViewer {
     });
   }
 
+  /** Start a non-destructive draft over the active label's committed, effective centers. */
+  public beginSubtractBrush(annotation: ViewerAnnotation): boolean {
+    const splat = this.currentSplat;
+    const owner = annotation.selectionOwner;
+    const objectId = annotation.transformObjectId;
+    if (!splat || !owner || !objectId || annotation.worldGeneration !== this.worldGeneration ||
+      !this.annotations.includes(annotation) || !isNonLodSplat(splat)) return false;
+    const unsupported = splat.worldModifiers?.length || splat.skinning || splat.covSplats ||
+      (splat as SplatMesh & { rgbaDisplaceEdits?: unknown }).rgbaDisplaceEdits;
+    if (unsupported) {
+      console.warn("[subtract-brush] Brushing is unavailable while additional world or skinning modifiers affect splat centers.");
+      return false;
+    }
+    const viewport = this.renderer.domElement.getBoundingClientRect();
+    if (viewport.width <= 0 || viewport.height <= 0 ||
+      Math.abs(this.camera.aspect - viewport.width / viewport.height) > 1e-3) {
+      console.warn("[subtract-brush] The active camera projection does not match the rendered canvas viewport.");
+      return false;
+    }
+    if (this.boxEditSession) this.endBoxEdit(this.boxEditAnnotation!, { reopen: false });
+    if (this.brushSession) this.endBrush(this.brushAnnotation!, { reopen: false });
+
+    const selection = owner.getIndexSelection(objectId);
+    const label = owner.getLabelForObject(objectId);
+    const labelDelta = owner.getTransform(objectId);
+    if (!selection || !label || !labelDelta || selection.selectedIds.length === 0) return false;
+    const expected = selection.selectedIds.slice();
+    const effective = new Uint32Array(expected.length);
+    let effectiveCount = 0;
+    for (const id of expected) if (owner.mask.getLabelAt(id) === label) effective[effectiveCount++] = id;
+    if (effectiveCount === 0) {
+      console.warn("[subtract-brush] This annotation has no effective Gaussians to brush.");
+      return false;
+    }
+    const effectiveIds = effective.slice(0, effectiveCount);
+
+    const equalIds = (a: Uint32Array, b: Uint32Array) => a.length === b.length && a.every((id, index) => id === b[index]);
+    const stateIsCurrent = () => {
+      if (this.currentSplat !== splat || this.worldGeneration !== annotation.worldGeneration ||
+        owner.isDisposed || !this.annotations.includes(annotation)) return false;
+      const current = owner.getIndexSelection(objectId);
+      if (!current || !equalIds(current.selectedIds, expected)) return false;
+      let effectiveIndex = 0;
+      for (const id of expected) {
+        const isOwned = owner.mask.getLabelAt(id) === label;
+        if (isOwned) {
+          if (effectiveIndex >= effectiveIds.length || effectiveIds[effectiveIndex] !== id) return false;
+          effectiveIndex++;
+        }
+      }
+      return effectiveIndex === effectiveIds.length;
+    };
+
+    let centers;
+    try {
+      centers = collectBrushLocalCenters(splat, effectiveIds);
+    } catch (error) {
+      console.warn("[subtract-brush] Could not read source Gaussian centers.", error);
+      return false;
+    }
+    if (centers.ids.length !== effectiveIds.length) {
+      console.warn("[subtract-brush] Some effective membership IDs do not resolve to source centers.");
+      return false;
+    }
+    if (this.activeTransformAnnotation) this.stopAnnotationTransform(this.activeTransformAnnotation);
+    for (const other of this.annotations) if (other !== annotation) other.pill?.hide();
+    this.selectedTransformAnnotation = annotation;
+    splat.updateWorldMatrix(true, false);
+    const capturedWorld = splat.matrixWorld.clone();
+    const capturedDelta = labelDelta.clone();
+    this.stopAnnotationTransform(annotation);
+    annotation.pill?.hide();
+    if (annotation.cardElement) annotation.cardElement.style.display = "none";
+
+    let capturedControls: { pointer: boolean; movement: boolean } | null = null;
+    const setControlsLocked = (locked: boolean) => {
+      if (locked) {
+        capturedControls ??= { pointer: this.controls.pointerControls.enable, movement: this.controls.fpsMovement.enable };
+        this.controls.pointerControls.enable = false;
+        this.controls.fpsMovement.enable = false;
+      } else if (capturedControls) {
+        this.controls.pointerControls.enable = capturedControls.pointer;
+        this.controls.fpsMovement.enable = capturedControls.movement;
+        capturedControls = null;
+      }
+    };
+    const getWorld = () => {
+      splat.updateWorldMatrix(true, false);
+      return splat.matrixWorld;
+    };
+    const session = new SubtractBrushSession({
+      scene: this.scene,
+      camera: this.camera,
+      domElement: this.renderer.domElement,
+      label: annotation.label ?? "Object",
+      committedIds: expected,
+      ids: effectiveIds,
+      localCenters: centers.positions,
+      labelDelta: capturedDelta,
+      splatWorld: capturedWorld,
+      getCurrentLabelDelta: () => owner.getTransform(objectId) ?? null,
+      getCurrentSplatWorld: getWorld,
+      isCurrent: stateIsCurrent,
+      setControlsLocked,
+      onApply: (result, validate) => void this.applySubtractBrush(annotation, result, validate),
+      onCancel: () => this.endBrush(annotation, { reopen: true }),
+    });
+    this.brushSession = session;
+    this.brushAnnotation = annotation;
+    return true;
+  }
+
+  public beginAddBrush(annotation: ViewerAnnotation): boolean {
+    const splat = this.currentSplat;
+    const owner = annotation.selectionOwner;
+    const objectId = annotation.transformObjectId;
+    const obb = annotation.worldObb ?? annotation.currentObb ?? annotation.initialObb;
+    if (!splat || !owner || !objectId || !obb || annotation.transformDirty ||
+      annotation.worldGeneration !== this.worldGeneration || !this.annotations.includes(annotation) || !isNonLodSplat(splat)) return false;
+    const unsupported = splat.worldModifiers?.length || splat.skinning || splat.covSplats ||
+      (splat as SplatMesh & { rgbaDisplaceEdits?: unknown }).rgbaDisplaceEdits;
+    if (unsupported) {
+      console.warn("[addition-brush] Brushing is unavailable while additional world or skinning modifiers affect splat centers.");
+      return false;
+    }
+    const viewport = this.renderer.domElement.getBoundingClientRect();
+    if (viewport.width <= 0 || viewport.height <= 0 ||
+      Math.abs(this.camera.aspect - viewport.width / viewport.height) > 1e-3) return false;
+    const label = owner.getLabelForObject(objectId);
+    const labelDelta = owner.getTransform(objectId);
+    const identity = new THREE.Matrix4();
+    if (!label || !labelDelta || !labelDelta.elements.every((value, i) => Math.abs(value - identity.elements[i]) <= 1e-6)) {
+      console.warn("[addition-brush] Reset the annotation pose before adding Gaussians.");
+      return false;
+    }
+    if (this.boxEditSession) this.endBoxEdit(this.boxEditAnnotation!, { reopen: false });
+    if (this.brushSession) this.endBrush(this.brushAnnotation!, { reopen: false });
+    const selection = owner.getIndexSelection(objectId);
+    if (!selection || selection.selectedIds.length === 0) return false;
+    const expected = selection.selectedIds.slice();
+    const equalIds = (a: Uint32Array, b: Uint32Array) => a.length === b.length && a.every((id, i) => id === b[i]);
+    const stateIsCurrent = () => {
+      if (this.currentSplat !== splat || this.worldGeneration !== annotation.worldGeneration || owner.isDisposed ||
+        !this.annotations.includes(annotation) || annotation.transformDirty) return false;
+      const current = owner.getIndexSelection(objectId);
+      const currentDelta = owner.getTransform(objectId);
+      return Boolean(current && equalIds(current.selectedIds, expected) && currentDelta &&
+        currentDelta.elements.every((value, i) => Math.abs(value - identity.elements[i]) <= 1e-6));
+    };
+    const capturedObb = new OBB(obb);
+    const equalMatrix = (a: THREE.Matrix4, b: THREE.Matrix4) => a.elements.every((value, i) => Math.abs(value - b.elements[i]) <= 1e-6);
+    if (this.activeTransformAnnotation) this.stopAnnotationTransform(this.activeTransformAnnotation);
+    for (const other of this.annotations) if (other !== annotation) other.pill?.hide();
+    this.selectedTransformAnnotation = annotation;
+    splat.updateWorldMatrix(true, false);
+    const capturedWorld = splat.matrixWorld.clone();
+    this.stopAnnotationTransform(annotation);
+    annotation.pill?.hide();
+    if (annotation.cardElement) annotation.cardElement.style.display = "none";
+    let capturedControls: { pointer: boolean; movement: boolean } | null = null;
+    const setControlsLocked = (locked: boolean) => {
+      if (locked) {
+        capturedControls ??= { pointer: this.controls.pointerControls.enable, movement: this.controls.fpsMovement.enable };
+        this.controls.pointerControls.enable = false;
+        this.controls.fpsMovement.enable = false;
+      } else if (capturedControls) {
+        this.controls.pointerControls.enable = capturedControls.pointer;
+        this.controls.fpsMovement.enable = capturedControls.movement;
+        capturedControls = null;
+      }
+    };
+    const getWorld = () => {
+      splat.updateWorldMatrix(true, false);
+      return splat.matrixWorld;
+    };
+    const session = new SubtractBrushSession({
+      scene: this.scene, camera: this.camera, domElement: this.renderer.domElement,
+      label: annotation.label ?? "Object", mode: "add", committedIds: expected,
+      ids: new Uint32Array(0), localCenters: new Float32Array(0),
+      labelDelta: identity, splatWorld: capturedWorld,
+      getCurrentLabelDelta: () => owner.getTransform(objectId) ?? null,
+      getCurrentSplatWorld: getWorld, isCurrent: stateIsCurrent, setControlsLocked,
+      onApply: () => undefined,
+      onApplyAdd: (result, validate) => void this.applyAddBrush(annotation, result, validate),
+      onRefreshCandidates: async (margin) => {
+        if (!stateIsCurrent()) throw new Error("The annotation changed; reopen the brush.");
+        const lifted = await liftCluster(splat, capturedObb, { margin, minOpacity: Number.MIN_VALUE, includePositions: true });
+        if (!stateIsCurrent() || !equalMatrix(capturedWorld, getWorld())) throw new Error("The scene changed during candidate refresh.");
+        const candidates = filterAdditionBrushCandidates(lifted, expected, (id) => owner.mask.getClaimingLabels(id).length > 0);
+        return { ...candidates, scannedCount: lifted.diagnostics.scanned, scanDurationMs: lifted.diagnostics.scanDurationMs };
+      },
+      onCancel: () => this.endBrush(annotation, { reopen: true }),
+    });
+    this.brushSession = session;
+    this.brushAnnotation = annotation;
+    return true;
+  }
+
+  private endBrush(annotation: ViewerAnnotation, options: { reopen: boolean }): void {
+    const session = this.brushSession;
+    this.brushSession = null;
+    this.brushAnnotation = null;
+    session?.dispose();
+    if (!options.reopen || !this.annotations.includes(annotation) || annotation.worldGeneration !== this.worldGeneration) return;
+    if (annotation.pill) {
+      this.selectedTransformAnnotation = annotation;
+      this.showAnnotationPill(annotation);
+      this.setAnnotationTransformMode(annotation, annotation.transformMode ?? "translate");
+    } else if (annotation.cardElement) annotation.cardElement.style.display = "block";
+  }
+
+  private async applySubtractBrush(
+    annotation: ViewerAnnotation,
+    result: SubtractBrushApplyResult,
+    validateSession: () => boolean,
+  ): Promise<void> {
+    const session = this.brushSession;
+    const owner = annotation.selectionOwner;
+    const objectId = annotation.transformObjectId;
+    const splat = this.currentSplat;
+    if (!session || this.brushAnnotation !== annotation || !owner || !objectId || !splat) return;
+    const generation = this.worldGeneration;
+    const shellCurrent = () => this.brushSession === session && this.brushAnnotation === annotation &&
+      this.worldGeneration === generation && this.currentSplat === splat && this.annotations.includes(annotation);
+    const current = () => shellCurrent() && validateSession();
+    session.setApplying(true);
+    try {
+      const update = await owner.updateIndicesPreservingOwnership(
+        objectId,
+        result.selectedIndices,
+        result.expectedIndices,
+        new Uint32Array(0),
+        current,
+        { requireNonEmpty: true, requireEffectiveMembership: true },
+      );
+      if (!shellCurrent()) return;
+      if (!update) {
+        session.setError("The brush session became stale before Apply. Cancel and reopen it.");
+        return;
+      }
+      if (update.status === "empty-selection") {
+        session.setError("At least one committed Gaussian must remain in the annotation.");
+        return;
+      }
+      if (update.status === "no-effective-selection") {
+        session.setError("At least one effectively owned Gaussian must remain in the annotation.");
+        return;
+      }
+      if (update.status === "stale-selection") {
+        session.setError("This annotation changed during the brush session. Cancel and reopen the brush.");
+        return;
+      }
+      if (update.status === "peer-claimed") {
+        session.setError("Ownership changed during Apply. Cancel and reopen the brush.");
+        return;
+      }
+      annotation.liftedIndices = update.selectedIds.slice();
+      this.endBrush(annotation, { reopen: true });
+    } catch (error) {
+      if (shellCurrent()) {
+        const detail = error instanceof Error ? error.message : String(error);
+        session.setError(`Could not apply subtraction: ${detail}`);
+      }
+    }
+  }
+
+  private async applyAddBrush(
+    annotation: ViewerAnnotation,
+    result: AdditionBrushApplyResult,
+    validateSession: () => boolean,
+  ): Promise<void> {
+    const session = this.brushSession;
+    const owner = annotation.selectionOwner;
+    const objectId = annotation.transformObjectId;
+    const splat = this.currentSplat;
+    if (!session || this.brushAnnotation !== annotation || !owner || !objectId || !splat) return;
+    const generation = this.worldGeneration;
+    const shellCurrent = () => this.brushSession === session && this.brushAnnotation === annotation &&
+      this.worldGeneration === generation && this.currentSplat === splat && this.annotations.includes(annotation);
+    const current = () => shellCurrent() && validateSession();
+    session.setApplying(true);
+    try {
+      const selectedIds = Uint32Array.from([...result.expectedIndices, ...result.addedIndices]).sort();
+      const update = await owner.updateIndicesPreservingOwnership(
+        objectId, selectedIds, result.expectedIndices, result.addedIndices, current,
+        { requireNonEmpty: true, requireEffectiveMembership: true },
+      );
+      if (!shellCurrent()) return;
+      if (!update) {
+        session.setError("The brush session became stale before Apply. Cancel and reopen it.");
+        return;
+      }
+      if (update.status === "peer-claimed") {
+        session.setError(`${update.conflictingIds.length} pending ${update.conflictingIds.length === 1 ? "addition was" : "additions were"} claimed by another annotation. No additions were committed; refresh candidates and try again.`);
+        return;
+      }
+      if (update.status === "stale-selection") {
+        session.setError("This annotation changed during the brush session. Cancel and reopen the brush.");
+        return;
+      }
+      if (update.status !== "committed") {
+        session.setError("The addition transaction could not be committed. No membership changes were made.");
+        return;
+      }
+      annotation.liftedIndices = update.selectedIds.slice();
+      this.endBrush(annotation, { reopen: true });
+    } catch (error) {
+      if (shellCurrent()) {
+        const detail = error instanceof Error ? error.message : String(error);
+        session.setError(`Could not apply additions: ${detail}`);
+      }
+    }
+  }
+
   /**
    * Manual box editing. Starts a draft session at the annotation's original pose;
    * nothing on the annotation changes until Apply, so Cancel restores the previous
@@ -1318,6 +1645,7 @@ export class SplatViewer {
    * gated behind Reset pose inside the session.
    */
   public beginBoxEdit(annotation: ViewerAnnotation): boolean {
+    if (this.brushSession) return false;
     const splat = this.currentSplat;
     const obb = annotation.worldObb;
     if (!splat || !obb || annotation.worldGeneration !== this.worldGeneration || !this.annotations.includes(annotation)) return false;

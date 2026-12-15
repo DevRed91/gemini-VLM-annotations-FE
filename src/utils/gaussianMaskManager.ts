@@ -333,6 +333,19 @@ export class GaussianMaskManager {
     return this.data[id];
   }
 
+  /** Copy the committed local-space delta for a label. */
+  getLabelTransform(label: number): THREE.Matrix4 {
+    validateLabel(label);
+    const matrix = new THREE.Matrix4();
+    for (let column = 0; column < 4; column++) {
+      const offset = (column * PALETTE_SIZE + label) * 4;
+      for (let component = 0; component < 4; component++) {
+        matrix.elements[column * 4 + component] = this.transformData[offset + component];
+      }
+    }
+    return matrix;
+  }
+
   getLabelColor(label: number): [number, number, number] {
     validateLabel(label);
     return [
