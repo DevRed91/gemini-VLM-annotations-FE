@@ -309,12 +309,15 @@ export class BoxEditSession {
     const camera = this.options.camera;
     const rect = this.options.domElement.getBoundingClientRect();
     const cameraPosition = camera.getWorldPosition(new THREE.Vector3());
-    const verticalFov = camera instanceof THREE.PerspectiveCamera ? THREE.MathUtils.degToRad(camera.fov) : 1;
+    const inverseScale = 2 / Math.abs(camera.projectionMatrix.elements[5]);
+    const viewportHeight = Math.max(1, rect.height);
     for (const face of BOX_FACES) {
       const handle = this.handles.get(face.id)!;
       const center = faceCenter(this.draftObb, face);
       handle.position.copy(center);
-      const unitsPerPixel = (2 * Math.tan(verticalFov / 2) * cameraPosition.distanceTo(center)) / Math.max(1, rect.height);
+      const unitsPerPixel = camera instanceof THREE.OrthographicCamera
+        ? inverseScale / viewportHeight
+        : inverseScale * cameraPosition.distanceTo(center) / viewportHeight;
       const hot = this.hoverFace?.id === face.id || this.drag?.face.id === face.id;
       handle.scale.setScalar(unitsPerPixel * HANDLE_RADIUS_PX * (hot ? 1.5 : 1));
       (handle.material as THREE.MeshBasicMaterial).color

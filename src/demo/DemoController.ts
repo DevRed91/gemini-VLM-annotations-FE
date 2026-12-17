@@ -54,7 +54,7 @@ import { STAGE_NAMES, StageOverlay, type StageLevel } from "./StageOverlay.ts";
  * restore performed by reset()).
  */
 export interface DemoHost {
-  camera: THREE.PerspectiveCamera;
+  camera: THREE.PerspectiveCamera | THREE.OrthographicCamera;
   cameraRig: THREE.Group;
   cameraOrientTarget: THREE.Quaternion | null;
   scene: THREE.Scene;
@@ -121,7 +121,7 @@ export interface DemoOptions {
 export interface PoseRecord {
   position: [number, number, number];
   quaternion: [number, number, number, number];
-  fov: number;
+  fov: number | null;
   rig: { position: [number, number, number]; quaternion: [number, number, number, number] };
   cameraLocalQuaternion: [number, number, number, number];
 }
@@ -665,11 +665,17 @@ export class DemoController {
     const { camera } = this.host;
     const { p, q, s } = this.sampleBuffer;
     camera.matrixWorld.decompose(p, q, s);
+    const projection = camera instanceof THREE.PerspectiveCamera
+      ? { fov: camera.fov, aspect: camera.aspect }
+      : {
+        fov: null,
+        aspect: (camera.right - camera.left) / (camera.top - camera.bottom),
+        orthographicHeight: camera.top - camera.bottom,
+      };
     return {
       position: [p.x, p.y, p.z],
       quaternion: [q.x, q.y, q.z, q.w],
-      fov: camera.fov,
-      aspect: camera.aspect,
+      ...projection,
       zoom: camera.zoom,
       near: camera.near,
       far: camera.far,
@@ -1059,7 +1065,7 @@ export class DemoController {
     return {
       position: [p.x, p.y, p.z],
       quaternion: [q.x, q.y, q.z, q.w],
-      fov: camera.fov,
+      fov: camera instanceof THREE.PerspectiveCamera ? camera.fov : null,
       rig: {
         position: cameraRig.position.toArray() as [number, number, number],
         quaternion: cameraRig.quaternion.toArray() as [number, number, number, number],

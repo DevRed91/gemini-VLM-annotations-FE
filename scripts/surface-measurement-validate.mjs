@@ -19,9 +19,44 @@ try {
   await page.goto(`${baseURL}/?wallMeasure=1`);
   await page.waitForFunction(() => window.__sl?.ready && window.__sl.splat.context.numSplats.value > 0);
   const panel = page.getByRole("region", { name: "Surface Measurement" });
-  const open = () => panel.getByRole("button", { name: "Surface Measurement", exact: true }).click();
-  const manual = () => panel.getByRole("button", { name: "Mark corners manually" }).click();
+  const open = () => panel.getByRole("button", { name: "Measure wall", exact: true }).click();
+  const more = panel.locator("details");
+  const showMore = async () => {
+    if (await more.getAttribute("open") === null) await more.locator("summary").click();
+  };
+  const option = async (name) => {
+    await showMore();
+    await panel.getByRole("button", { name, exact: true }).click();
+  };
+  const manual = async () => {
+    const button = panel.getByRole("button", { name: "Mark corners manually" });
+    if (!await button.isVisible()) await showMore();
+    await button.click();
+  };
   const status = panel.locator("output");
+  const projection = panel.getByLabel("Camera projection");
+  const switchProjection = async (mode) => {
+    await showMore();
+    await projection.selectOption(mode);
+    await more.locator("summary").click();
+  };
+  const accept = panel.getByRole("button", { name: "Accept", exact: true });
+  const adjust = panel.getByRole("button", { name: "Adjust corners", exact: true });
+  const dragCorner = async (index, dx, dy) => {
+    const handle = await page.locator(".surface-measurement-dot:visible").nth(index).boundingBox();
+    assert.ok(handle);
+    const x = handle.x + handle.width / 2, y = handle.y + handle.height / 2;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + dx, y + dy, { steps: 4 });
+    await page.mouse.up();
+    await stage("edit");
+  };
+  const cameraState = () => page.evaluate(() => {
+    const { camera } = window.__sl;
+    camera.updateWorldMatrix(true, false);
+    return { pose: camera.matrixWorld.toArray(), projection: camera.projectionMatrix.toArray(), type: camera.type };
+  });
   const vertices = () => page.evaluate(() => Array.from(window.__sl.viewer.surfaceMeasurement.group.children[0].geometry.attributes.position.array));
   const stage = async (name) => {
     try {
@@ -39,7 +74,7 @@ try {
   await page.evaluate(() => {
     const { viewer, splat } = window.__sl;
     const original = splat.raycast.bind(splat);
-    window.wallValidation = { requests: 0, casts: 0 };
+    window.wallValidation = { requests: 0, wallRequests: 0, casts: 0, wallReply: "valid" };
     splat.raycast = (...args) => {
       window.wallValidation.casts++;
       return original(...args);
@@ -47,6 +82,25 @@ try {
     const fetchOriginal = window.fetch;
     window.fetch = (input, init) => {
       if (!String(input).includes("/annotate")) return fetchOriginal(input, init);
+      if (document.querySelector('.surface-measurement[data-stage="fitting"]')) {
+        const state = window.wallValidation;
+        state.wallRequests++;
+        const { image, clickX, clickY } = JSON.parse(init.body);
+        state.wallRequest = { image: image.startsWith("data:image/"), clickX, clickY };
+        if (state.wallReply === "unavailable") return Promise.resolve(Response.json({}, { status: 503 }));
+        if (state.wallReply === "pending") {
+          return new Promise((_resolve, reject) => {
+            init.signal.addEventListener("abort", () => {
+              state.wallAborted = true;
+              reject(init.signal.reason);
+            }, { once: true });
+          });
+        }
+        return Promise.resolve(Response.json({ objects: [
+          { label: "Picture on the wall", box: [0.48, 0.48, 0.52, 0.52] },
+          { label: "Accent wall", box: state.wallReply === "clipped" ? [0, 0.23, 0.77, 0.77] : [0.23, 0.23, 0.77, 0.77] },
+        ] }));
+      }
       window.wallValidation.requests++;
       return Promise.resolve(Response.json({ objects: [{
         label: "Cabinet", description: "Drawers", box: [0.77, 0.74, 0.977, 0.995],
@@ -55,86 +109,108 @@ try {
     if (!viewer.objectHighlighter) throw new Error("Enable Gaussian highlighting for this validator.");
   });
 
-  // Exercise automatic proposals against a bounded, synthetic wall plane.
+  // Exercise the automatic workflow against a bounded, fixed wall in world space.
+  await switchProjection("orthographic");
   await page.evaluate(() => {
     const { splat, camera, THREE } = window.__sl;
     window.wallValidation.restoreRaycast = splat.raycast;
+    camera.updateWorldMatrix(true, false);
+    const frame = camera.clone();
+    frame.matrixWorldInverse.copy(camera.matrixWorldInverse);
     const normal = camera.getWorldDirection(new THREE.Vector3()).negate();
-    const point = camera.getWorldPosition(new THREE.Vector3()).addScaledVector(normal, -5);
-    const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(normal, point);
+    const eye = camera.getWorldPosition(new THREE.Vector3());
+    window.wallValidation.blockCorner = false;
+    window.wallValidation.surfaceDepth = 5;
     splat.raycast = (caster, hits) => {
-      const hit = caster.ray.intersectPlane(plane, new THREE.Vector3());
+      const state = window.wallValidation;
+      const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(normal,
+        eye.clone().addScaledVector(normal, -state.surfaceDepth));
+      let hit = caster.ray.intersectPlane(plane, new THREE.Vector3());
       if (!hit) return;
-      const ndc = hit.clone().project(camera);
+      const ndc = hit.clone().project(frame);
       if (Math.abs(ndc.x) > 0.5 || Math.abs(ndc.y) > 0.5) return;
+      if (state.blockCorner && ndc.x < -0.36 && ndc.y > 0.36) {
+        hit = caster.ray.intersectPlane(plane.clone().translate(normal), new THREE.Vector3());
+      }
       hits.push({ point: hit, distance: caster.ray.origin.distanceTo(hit), object: splat });
     };
   });
   await open();
   await page.mouse.click(550, 360);
   await stage("edit");
-  assert.match(await status.textContent(), /Proposed wall corners/);
+  assert.deepEqual(await page.evaluate(() => window.wallValidation.wallRequest), { image: true, clickX: 0.5, clickY: 0.5 });
+  assert.match(await status.textContent(), /Review the dimensions/);
+  const previewLabels = page.locator(".surface-measurement-dimension:visible");
+  assert.equal(await previewLabels.count(), 2);
+  assert.match(await previewLabels.first().textContent(), /Width .*scene units/);
+  assert.equal(await page.locator(".surface-measurement-dot:visible").count(), 0);
+  assert.ok(await accept.isEnabled());
   await panel.getByRole("button", { name: "Cancel measurement" }).click();
-  console.log("PASS automatic wall proposal and cancellation");
+
+  await page.evaluate(() => { window.wallValidation.wallReply = "clipped"; });
+  await open();
+  await page.mouse.click(550, 360);
+  await stage("reframe");
+  assert.match(await status.textContent(), /Top wall edge is clipped.*Reframe/);
+  assert.ok(await page.locator(".surface-measurement-edge").isVisible());
+  assert.equal(await accept.count(), 0);
+  assert.ok(await panel.getByRole("button", { name: "Mark corners manually" }).isEnabled());
+  await option("Zoom out");
+  await more.locator("summary").click();
+  await panel.getByRole("button", { name: "Recheck wall" }).click();
+  await stage("edit");
+  assert.ok(await accept.isEnabled());
+  assert.equal(await page.evaluate(() => window.wallValidation.wallRequests), 2);
+  await panel.getByRole("button", { name: "Cancel measurement" }).click();
+  await option("Zoom in");
+  await more.locator("summary").click();
+
+  for (const reply of ["unavailable", "pending"]) {
+    await page.evaluate((reply) => { window.wallValidation.wallReply = reply; }, reply);
+    await open();
+    await page.mouse.click(550, 360);
+    if (reply === "unavailable") {
+      await stage("seed");
+      assert.match(await status.textContent(), /Gemini is unavailable/i);
+      assert.ok(await panel.getByRole("button", { name: "Mark corners manually" }).isEnabled());
+    } else await page.waitForFunction(() => window.wallValidation.wallRequests === 4);
+    await panel.getByRole("button", { name: "Cancel measurement" }).click();
+  }
+  await page.waitForFunction(() => window.wallValidation.wallAborted);
+  await page.evaluate(() => { window.wallValidation.wallReply = "valid"; });
+  console.log("PASS wall preview, clipped edge highlight, reframe and recheck without resending to Gemini, outage and cancellation");
 
   await open();
   await page.mouse.click(550, 360);
   await stage("edit");
+  await adjust.click();
   const beforeSnap = await vertices();
-  await page.evaluate(() => {
-    const { splat, camera, viewer, THREE } = window.__sl;
-    const normal = camera.getWorldDirection(new THREE.Vector3()).negate();
-    const eye = camera.getWorldPosition(new THREE.Vector3());
-    const mesh = viewer.surfaceMeasurement.group.children[0];
-    const blocked = new THREE.Vector3().fromBufferAttribute(mesh.geometry.attributes.position, 0).project(camera);
-    const wall = new THREE.Plane().setFromNormalAndCoplanarPoint(normal, eye.clone().addScaledVector(normal, -4.975));
-    const revealedWall = new THREE.Plane().setFromNormalAndCoplanarPoint(normal, eye.clone().addScaledVector(normal, -5.01));
-    const foreground = new THREE.Plane().setFromNormalAndCoplanarPoint(normal, eye.clone().addScaledVector(normal, -4));
-    window.wallValidation.blockCorner = true;
-    splat.raycast = (caster, hits) => {
-      const visibleWall = window.wallValidation.blockCorner ? wall : revealedWall;
-      let point = caster.ray.intersectPlane(visibleWall, new THREE.Vector3());
-      if (!point) return;
-      const ndc = point.clone().project(camera);
-      if (window.wallValidation.blockCorner && Math.abs(ndc.x - blocked.x) < 0.1 && Math.abs(ndc.y - blocked.y) < 0.1) {
-        point = caster.ray.intersectPlane(foreground, new THREE.Vector3());
-      }
-      hits.push({ point, distance: caster.ray.origin.distanceTo(point), object: splat });
-    };
-  });
-  await panel.getByRole("button", { name: "Snap to wall surface" }).click();
-  await stage("edit");
-  assert.match(await status.textContent(), /3 of 4 corners anchored/);
+  await page.evaluate(() => { window.wallValidation.surfaceDepth = 4.975; });
+  await dragCorner(1, -5, 3);
+  assert.ok(await accept.isEnabled(), await status.textContent());
   const snapped = await vertices();
   assert.deepEqual(snapped.slice(0, 3), beforeSnap.slice(0, 3));
-  assert.notDeepEqual(snapped.slice(3), beforeSnap.slice(3));
-  const depths = await page.evaluate((positions) => {
-    const { camera, THREE } = window.__sl;
-    return [0, 3, 6, 9].map((offset) =>
-      -new THREE.Vector3().fromArray(positions, offset).applyMatrix4(camera.matrixWorldInverse).z);
-  }, snapped);
-  assert.ok(Math.abs(depths[0] - 5) < 1e-5, `Expected plane depth at the blocked corner, got ${depths[0]}`);
-  assert.ok(depths.slice(1).every((depth) => Math.abs(depth - 4.975) < 1e-5), `Expected Gaussian hit depths, got ${depths}`);
-  await panel.getByRole("button", { name: "Confirm", exact: true }).click();
-  assert.match(await status.textContent(), /Wall-local extents · Width .* scene units/);
-  await panel.getByRole("button", { name: "Edit corners", exact: true }).click();
-  assert.equal(await page.locator(".surface-measurement-dot.is-anchored:visible").count(), 3);
-  await panel.getByRole("button", { name: "Cancel edits", exact: true }).click();
-  assert.deepEqual(await vertices(), snapped);
+  assert.notDeepEqual(snapped.slice(3, 6), beforeSnap.slice(3, 6));
+  assert.deepEqual(snapped.slice(6), beforeSnap.slice(6));
+  assert.equal(await page.locator(".surface-measurement-dot.is-anchored:visible").count(), 1);
+  await page.evaluate(() => { window.wallValidation.blockCorner = true; });
+  await dragCorner(0, 5, 2);
+  assert.ok(await accept.isDisabled(), "An edge obscured by foreground geometry must block acceptance");
+  assert.ok(await page.locator(".surface-measurement-edge").isVisible());
+  assert.equal(await page.locator(".surface-measurement-dot.is-anchored:visible").count(), 1);
   await page.evaluate(() => { window.wallValidation.blockCorner = false; });
-  await panel.getByRole("button", { name: "Edit corners", exact: true }).click();
-  await panel.getByRole("button", { name: "Snap to wall surface" }).click();
-  await stage("edit");
-  assert.match(await status.textContent(), /All four corners anchored/);
-  const completedAnchors = await vertices();
-  assert.notDeepEqual(completedAnchors.slice(0, 3), snapped.slice(0, 3));
-  assert.deepEqual(completedAnchors.slice(3), snapped.slice(3));
-  await panel.getByRole("button", { name: "Confirm", exact: true }).click();
+  await dragCorner(0, -5, -2);
+  assert.ok(await accept.isEnabled(), await status.textContent());
+  assert.equal(await page.locator(".surface-measurement-dot.is-anchored:visible").count(), 2);
+  await accept.click();
+  assert.match(await status.textContent(), /Width .* scene units/);
+  const confirmedVertices = await vertices();
   const knownLength = panel.getByLabel("Known distance");
   const unit = panel.getByLabel("Reference unit");
   const applyReference = panel.getByRole("button", { name: "Apply reference" });
-  await panel.getByRole("button", { name: "Set reference measurement" }).click();
+  await panel.getByRole("button", { name: "Set scale", exact: true }).click();
   await stage("reference");
+  assert.ok(await projection.isDisabled());
   await clickMarks([[500, 360], [600, 360]]);
   await knownLength.fill("0");
   await applyReference.click();
@@ -143,29 +219,123 @@ try {
   await applyReference.click();
   await stage("confirmed");
   assert.match(await status.textContent(), /Estimated width .* ft\nArea .* ft²/);
-  assert.doesNotMatch(await status.textContent(), /Scale check pending|Wall-local extents|scene units|corners anchored/);
-  await panel.getByRole("button", { name: "Check scale" }).click();
+  assert.match(await previewLabels.first().textContent(), /Width ≈.* ft/);
+  assert.equal(await panel.getByRole("button", { name: "Check scale" }).count(), 0);
+  assert.equal(await panel.getByRole("button", { name: "Set scale", exact: true }).count(), 0);
+  await option("Check scale");
   await clickMarks([[500, 385], [600, 385]]);
   await unit.selectOption("in");
   await knownLength.fill("96");
   await applyReference.click();
   assert.match(await status.textContent(), /96.0 in estimated, 96.0 in measured \(0.0% difference\)/);
-  await panel.getByRole("button", { name: "Set reference measurement" }).click();
+  await option("Change scale");
   await page.mouse.click(550, 360);
   await panel.getByRole("button", { name: "Cancel reference" }).click();
   assert.match(await status.textContent(), /0.0% difference/);
-  assert.deepEqual(await vertices(), completedAnchors);
-  await panel.getByRole("button", { name: "Clear scale" }).click();
+  assert.deepEqual(await vertices(), confirmedVertices);
+  const calibratedDimensions = await status.textContent();
+  await switchProjection("perspective");
+  const perspective = await cameraState();
+  await switchProjection("orthographic");
+  const orthographic = await cameraState();
+  assert.equal(orthographic.type, "OrthographicCamera");
+  assert.deepEqual(orthographic.pose, perspective.pose);
+  assert.equal(await status.textContent(), calibratedDimensions);
+  await switchProjection("perspective");
+  assert.deepEqual(await cameraState(), perspective);
+  await option("Face wall");
+  assert.equal(await projection.inputValue(), "orthographic");
+  assert.deepEqual(await vertices(), confirmedVertices);
+  const align = await page.evaluate(() => {
+    const { viewer, camera, THREE } = window.__sl;
+    const { plane, corners } = viewer.surfaceMeasurement.confirmed;
+    return {
+      alignment: Math.abs(plane.normal.dot(camera.getWorldDirection(new THREE.Vector3()))),
+      corners: corners.map((corner) => corner.clone().project(camera).toArray()),
+    };
+  });
+  assert.ok(align.alignment > 1 - 1e-8);
+  assert.ok(align.corners.flat().every((value) => Math.abs(value) < 1));
+  const wallView = await cameraState();
+  await option("Zoom in");
+  assert.notDeepEqual((await cameraState()).projection, wallView.projection);
+  await option("Zoom out");
+  await more.locator("summary").click();
+  await adjust.click();
+  await stage("edit");
+  assert.ok(await projection.isDisabled());
+  await panel.getByRole("button", { name: "Cancel edits", exact: true }).click();
+  await option("Return to previous view");
+  assert.deepEqual(await cameraState(), perspective);
+  assert.deepEqual(await vertices(), confirmedVertices);
+  assert.equal(await status.textContent(), calibratedDimensions);
+  await panel.getByRole("button", { name: "Measure another wall" }).click();
+  await page.mouse.click(550, 360);
+  await stage("edit");
+  assert.match(await previewLabels.first().textContent(), /Width ≈.* ft/);
+  await accept.click();
+  await option("Clear scale");
   assert.doesNotMatch(await status.textContent(), /Estimated width/);
-  console.log("PASS reference calibration, mixed-unit check, cancellation and reset");
-  await panel.getByRole("button", { name: "Clear measurement" }).click();
+  console.log("PASS automatic snapping, edited-edge validation, reusable calibration, secondary menu and camera controls");
+  await panel.getByRole("button", { name: "Measure another wall" }).click();
   await panel.getByRole("button", { name: "Cancel measurement" }).click();
   await page.evaluate(() => {
     window.__sl.splat.raycast = window.wallValidation.restoreRaycast;
     delete window.wallValidation.restoreRaycast;
     window.wallValidation.casts = 0;
   });
-  console.log("PASS Gaussian corner anchors, foreground rejection and later anchoring of an unobserved corner");
+  // The center ray is common to both views and should hit the same real Gaussian surface.
+  const centerHit = () => page.evaluate(() => window.__sl.viewer.splatRay(0.5, 0.5)?.intersection?.point.toArray());
+  const originalHit = await centerHit();
+  assert.ok(originalHit);
+  await switchProjection("orthographic");
+  await settle();
+  const orthoHit = await centerHit();
+  assert.ok(orthoHit?.every((value, i) => Math.abs(value - originalHit[i]) < 1e-5));
+  const snapshot = await page.evaluate(() => {
+    const { viewer, shaderErrors, glError } = window.__sl;
+    const snapshot = viewer.captureViewSnapshot();
+    const buffer = document.createElement("canvas");
+    buffer.width = buffer.height = 16;
+    const ctx = buffer.getContext("2d");
+    ctx.drawImage(viewer.renderer.domElement, 0, 0, 16, 16);
+    const pixels = ctx.getImageData(0, 0, 16, 16).data;
+    return {
+      projection: snapshot.camera.projectionKind, shaderErrors, glError: glError(),
+      colors: new Set(Array.from({ length: 256 }, (_, i) => pixels.slice(4 * i, 4 * i + 4).join(","))).size,
+    };
+  });
+  assert.equal(snapshot.projection, "orthographic");
+  assert.ok(snapshot.colors > 16, "Expected a rendered Gaussian scene in orthographic projection");
+  assert.deepEqual(snapshot.shaderErrors, []);
+  assert.equal(snapshot.glError, 0);
+  // Fit actual Gaussian hits in orthographic mode using the same physical
+  // target as the perspective manual test, projected into the active camera.
+  await switchProjection("perspective");
+  const worldMarks = await page.evaluate((pixels) => {
+    const { viewer } = window.__sl;
+    return pixels.map(([x, y]) => viewer.splatRay(x / 1100, y / 720)?.intersection?.point.toArray());
+  }, [[880, 323], ...marks]);
+  assert.ok(worldMarks.every(Boolean));
+  await switchProjection("orthographic");
+  const orthoMarks = await page.evaluate((points) => {
+    const { camera, THREE } = window.__sl;
+    return points.map((point) => {
+      const ndc = new THREE.Vector3().fromArray(point).project(camera);
+      return [(1 + ndc.x) * 550, (1 - ndc.y) * 360];
+    });
+  }, worldMarks);
+  await open();
+  await manual();
+  await clickMarks(orthoMarks);
+  await stage("edit");
+  await accept.click();
+  assert.match(await status.textContent(), /Width .*scene units/);
+  await panel.getByRole("button", { name: "Measure another wall" }).click();
+  await panel.getByRole("button", { name: "Cancel measurement" }).click();
+  await switchProjection("perspective");
+  await page.evaluate(() => { window.wallValidation.casts = 0; });
+  console.log("PASS real Gaussian rendering, center picking and manual fitting in orthographic projection");
   const annotationTool = page.locator("#annotationToolButton");
   await annotationTool.click();
   await open();
@@ -186,18 +356,20 @@ try {
   await stage("edit");
   assert.equal(await page.evaluate(() => window.wallValidation.casts), 26);
   const beforeEdit = await vertices();
+  await adjust.click();
   await page.mouse.move(...marks[0]);
   await page.mouse.down();
   await page.mouse.move(827, 235, { steps: 4 });
   await page.mouse.up();
+  await stage("edit");
   const afterEdit = await vertices();
   assert.notDeepEqual(afterEdit.slice(0, 3), beforeEdit.slice(0, 3));
   assert.deepEqual(afterEdit.slice(3), beforeEdit.slice(3));
-  assert.equal(await page.evaluate(() => window.wallValidation.casts), 26);
+  assert.ok(await page.evaluate(() => window.wallValidation.casts > 26));
 
-  await panel.getByRole("button", { name: "Confirm", exact: true }).click();
+  await accept.click();
   await page.mouse.click(880, 323);
-  assert.match(await status.textContent(), /Wall-local extents[\s\S]+Area.+scene units²/);
+  assert.match(await status.textContent(), /Width [\s\S]+Area.+scene units²/);
   const anchored = await page.evaluate(() => {
     const { viewer, THREE } = window.__sl;
     const group = viewer.surfaceMeasurement.group;
@@ -227,7 +399,7 @@ try {
   assert.match(await status.textContent(), /Area/);
   const originalDimensions = await status.textContent();
   const reopenCorners = async () => {
-    await panel.getByRole("button", { name: "Edit corners", exact: true }).click();
+    await panel.getByRole("button", { name: "Adjust corners", exact: true }).click();
     await stage("edit");
     assert.equal(await page.locator(".surface-measurement-dot:visible").count(), 4);
     assert.deepEqual(await vertices(), afterEdit);
@@ -240,6 +412,7 @@ try {
     await page.mouse.down();
     await page.mouse.move(x, y + 24, { steps: 4 });
     await page.mouse.up();
+    await stage("edit");
     assert.notDeepEqual((await vertices()).slice(0, 3), afterEdit.slice(0, 3));
     assert.deepEqual((await vertices()).slice(3), afterEdit.slice(3));
   };
@@ -250,10 +423,10 @@ try {
   assert.equal(await status.textContent(), originalDimensions);
   await reopenCorners();
   await dragReopenedCorner();
-  await panel.getByRole("button", { name: "Confirm", exact: true }).click();
+  await accept.click();
   assert.match(await status.textContent(), /Area/);
   assert.notEqual(await status.textContent(), originalDimensions);
-  assert.equal(await page.evaluate(() => window.wallValidation.casts), 26);
+  assert.ok(await page.evaluate(() => window.wallValidation.casts > 26));
   await panel.getByRole("button", { name: "Exit measurement" }).click();
   await page.evaluate((home) => window.__sl.viewer.cameraRig.position.fromArray(home), anchored.home);
   await settle();
@@ -263,7 +436,7 @@ try {
   console.log("PASS fit, edit, confirm, reopen after moving the camera, cancel edits, capture exclusion and annotation click isolation");
 
   await open();
-  await panel.getByRole("button", { name: "Clear measurement" }).click();
+  await panel.getByRole("button", { name: "Measure another wall" }).click();
   await manual();
   await page.mouse.click(880, 323);
   await stage("corners");
@@ -301,6 +474,27 @@ try {
   await page.waitForFunction(() => window.__sl.viewer.annotations.some((a) => a.label === "Cabinet" && a.worldObb));
   await annotationTool.click();
   assert.equal(await page.evaluate(() => window.wallValidation.requests), 1);
+  await switchProjection("orthographic");
+  const boxEditCamera = await page.evaluate(() => {
+    const { viewer, diagnostics } = window.__sl;
+    if (!viewer.beginBoxEdit(viewer.annotations[0])) return null;
+    viewer.boxEditSession.update();
+    return {
+      session: viewer.boxEditSession.options.camera.type,
+      diagnostics: diagnostics.captureLiveState().camera.cameraType,
+      handleScale: viewer.boxEditSession.handles.values().next().value.scale.x,
+    };
+  });
+  assert.equal(boxEditCamera?.session, "OrthographicCamera");
+  assert.equal(boxEditCamera?.diagnostics, "OrthographicCamera");
+  assert.ok(boxEditCamera.handleScale > 0 && Number.isFinite(boxEditCamera.handleScale));
+  await page.waitForFunction(() => document.querySelector(".surface-measurement-view select").disabled);
+  await page.evaluate(() => {
+    const { viewer } = window.__sl;
+    viewer.endBoxEdit(viewer.annotations[0], { reopen: false });
+  });
+  await switchProjection("perspective");
+  console.log("PASS orthographic box edit and diagnostics camera");
   await page.evaluate(async () => {
     // A single-view annotation has no move controls. Seed an exact-index
     // annotation from its fitted OBB and real committed splat membership.
@@ -403,7 +597,7 @@ try {
   }), [false, false, false, false]);
   await clickMarks();
   await stage("edit");
-  await panel.getByRole("button", { name: "Confirm", exact: true }).click();
+  await accept.click();
   await page.evaluate(() => {
     const { viewer } = window.__sl;
     window.wallValidation.disposed = 0;
@@ -428,6 +622,11 @@ try {
   assert.ok(await page.evaluate(() => window.__sl.viewer.controls.fpsMovement.enable));
   assert.deepEqual(errors, []);
   console.log("PASS identity-label measurement after brush commits, scene cleanup and stale draft release");
+  await page.goto(baseURL);
+  await page.waitForFunction(() => !!window.__sl?.camera);
+  assert.equal(await page.getByLabel("Camera projection").count(), 0);
+  assert.equal((await cameraState()).type, "PerspectiveCamera");
+  console.log("PASS camera projection controls stay behind the wall measurement flag");
   console.log("Apartment timings (ms)", JSON.stringify(timings));
 } finally {
   await browser.close();

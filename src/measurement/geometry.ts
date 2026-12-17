@@ -144,11 +144,12 @@ export function intersectWall(
   ray: SnapshotRay,
   plane: WallPlane,
   maxDistance: number,
+  minIncidence = 0.05,
 ): Vector3 | null {
   const origin = new Vector3().copy(ray.origin);
   const direction = new Vector3().copy(ray.direction).normalize();
   const denominator = plane.normal.dot(direction);
-  if (Math.abs(denominator) < 0.05) return null;
+  if (Math.abs(denominator) < minIncidence) return null;
   const distance = plane.normal.dot(plane.point.clone().sub(origin)) / denominator;
   if (!(distance > 0 && distance <= maxDistance)) return null;
   return origin.addScaledVector(direction, distance);

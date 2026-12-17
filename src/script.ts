@@ -66,7 +66,8 @@ import { defaultGaussianMaskColor } from "./utils/gaussianMaskManager";
 import { isNonLodSplat } from "./utils/gaussianIndexSupport";
 import { dispatchGeminiInference, isDemoInferenceSuppressed } from "./utils/inferenceSuppression";
 import type { SelectedMultiViewObject } from "./demo/multiViewDetection.ts";
-import type { SurfaceMeasurement, SurfaceMeasurementHost } from "./measurement/SurfaceMeasurement.ts";
+import type { ProjectionMode, SurfaceMeasurement, SurfaceMeasurementHost, ViewerCamera } from "./measurement/SurfaceMeasurement.ts";
+import type { WallPlane } from "./measurement/geometry.ts";
 import { FloatingObjectPill, type TransformGizmoMode } from "./viewer/FloatingObjectPill.ts";
 import { BoxEditSession, type BoxEditCaptureView, type BoxEditResult } from "./viewer/BoxEditSession.ts";
 import { collectSelectionCenters, type SelectionCenters } from "./utils/boxEdit.ts";
@@ -226,7 +227,18 @@ interface ViewerAnnotation {
 
 export class SplatViewer {
   private scene: THREE.Scene;
-  private camera: THREE.PerspectiveCamera;
+  private camera: ViewerCamera;
+  private readonly perspectiveCamera: THREE.PerspectiveCamera;
+  private orthographicCamera: THREE.OrthographicCamera | null = null;
+  private previousWallView: {
+    camera: ViewerCamera;
+    rigPosition: THREE.Vector3;
+    rigQuaternion: THREE.Quaternion;
+    localPosition: THREE.Vector3;
+    localQuaternion: THREE.Quaternion;
+    orthographicHalfHeight: number;
+    orthographicZoom: number;
+  } | null = null;
   private renderer: THREE.WebGLRenderer;
   private spark: SparkRenderer;
   private controls: SparkControls;
@@ -296,7 +308,7 @@ export class SplatViewer {
 
   constructor() {
     this.scene = new THREE.Scene();
-    this.camera = new THREE.PerspectiveCamera(
+    this.camera = this.perspectiveCamera = new THREE.PerspectiveCamera(
       60,
       window.innerWidth / window.innerHeight,
       0.01,
@@ -401,9 +413,137 @@ export class SplatViewer {
   }
 
   private onWindowResize() {
-    this.camera.aspect = window.innerWidth / window.innerHeight;
-    this.camera.updateProjectionMatrix();
+    this.perspectiveCamera.aspect = window.innerWidth / window.innerHeight;
+    this.perspectiveCamera.updateProjectionMatrix();
+    if (this.orthographicCamera) this.resizeOrthographic(this.orthographicCamera);
     this.renderer.setSize(window.innerWidth, window.innerHeight);
+  }
+
+  private resizeOrthographic(camera: THREE.OrthographicCamera): void {
+    camera.right = camera.top * this.perspectiveCamera.aspect;
+    camera.left = -camera.right;
+    camera.updateProjectionMatrix();
+  }
+
+  private getOrthographicCamera(): THREE.OrthographicCamera {
+    if (!this.orthographicCamera) {
+      const { near, far } = this.perspectiveCamera;
+      this.orthographicCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, near, far);
+      this.cameraRig.add(this.orthographicCamera);
+    }
+    return this.orthographicCamera;
+  }
+
+  private canChangeMeasurementView(): boolean {
+    return !(this.measurementViewLocked || this.boxEditSession || this.brushSession || this.activeTransformAnnotation);
+  }
+
+  private stopCameraMotion(): void {
+    this.cameraOrientTarget = null;
+    const { pointerControls } = this.controls;
+    pointerControls.scroll.set(0, 0, 0);
+    pointerControls.moveVelocity.set(0, 0, 0);
+    pointerControls.rotateVelocity.set(0, 0, 0);
+  }
+
+  private activateCamera(camera: ViewerCamera): void {
+    this.stopCameraMotion();
+    const sortRadial = camera instanceof THREE.PerspectiveCamera;
+    if (this.spark.sortRadial !== sortRadial) {
+      this.spark.sortRadial = sortRadial;
+      // Re-sort even when the new projection uses the same camera pose.
+      this.currentSplat?.updateVersion();
+    }
+    this.camera = camera;
+    camera.updateWorldMatrix(true, false);
+    this.annotationDiagnostics?.setCamera(camera);
+  }
+
+  private setMeasurementProjection(mode: ProjectionMode, target?: THREE.Vector3): void {
+    if (!this.canChangeMeasurementView()) return;
+    const camera = this.camera;
+    if (mode === "perspective") {
+      if (camera === this.perspectiveCamera) return;
+      this.perspectiveCamera.position.copy(camera.position);
+      this.perspectiveCamera.quaternion.copy(camera.quaternion);
+      this.activateCamera(this.perspectiveCamera);
+      return;
+    }
+    if (!(camera instanceof THREE.PerspectiveCamera)) return;
+    camera.updateWorldMatrix(true, false);
+    const point = target?.clone().project(camera);
+    const targetVisible = point && Math.abs(point.x) <= 1 && Math.abs(point.y) <= 1 && Math.abs(point.z) <= 1;
+    const focus = targetVisible ? target : this.splatLoaded ? this.splatRay(0.5, 0.5)?.intersection?.point : undefined;
+    const depth = focus ? -focus.clone().applyMatrix4(camera.matrixWorldInverse).z : 3;
+    const ortho = this.getOrthographicCamera();
+    ortho.position.copy(camera.position);
+    ortho.quaternion.copy(camera.quaternion);
+    ortho.top = Math.max(camera.near * 2, depth) / camera.projectionMatrix.elements[5];
+    ortho.bottom = -ortho.top;
+    ortho.zoom = 1;
+    this.resizeOrthographic(ortho);
+    this.activateCamera(ortho);
+  }
+
+  private faceMeasuredWall(plane: WallPlane, corners: readonly THREE.Vector3[], topInset: number): void {
+    if (!this.canChangeMeasurementView()) return;
+    const camera = this.camera;
+    const ortho = this.getOrthographicCamera();
+    const eye = camera.getWorldPosition(new THREE.Vector3());
+    const normal = plane.normal.clone();
+    if (normal.dot(eye.sub(plane.point)) < 0) normal.negate();
+    const rotation = new THREE.Matrix4().lookAt(normal, new THREE.Vector3(), THREE.Object3D.DEFAULT_UP);
+    const inverseRotation = rotation.clone().transpose();
+    const bounds = new THREE.Box3().setFromPoints(
+      corners.map((corner) => corner.clone().sub(plane.point).applyMatrix4(inverseRotation)),
+    );
+    const size = bounds.getSize(new THREE.Vector3());
+    const center = bounds.getCenter(new THREE.Vector3());
+    // Stay on the current side of the wall and keep the closest corner beyond the near plane.
+    center.z = Math.max(Math.abs(normal.dot(eye)), bounds.max.z + 2 * ortho.near);
+    this.previousWallView ??= {
+      camera,
+      rigPosition: this.cameraRig.position.clone(),
+      rigQuaternion: this.cameraRig.quaternion.clone(),
+      localPosition: camera.position.clone(),
+      localQuaternion: camera.quaternion.clone(),
+      orthographicHalfHeight: ortho.top,
+      orthographicZoom: ortho.zoom,
+    };
+    ortho.top = 0.6 * Math.max(size.y / (1 - topInset), size.x / this.perspectiveCamera.aspect);
+    ortho.bottom = -ortho.top;
+    ortho.zoom = 1;
+    center.y += ortho.top * topInset;
+    this.cameraRig.position.copy(center.applyMatrix4(rotation).add(plane.point));
+    this.cameraRig.quaternion.setFromRotationMatrix(rotation);
+    ortho.position.set(0, 0, 0);
+    ortho.quaternion.identity();
+    this.resizeOrthographic(ortho);
+    this.activateCamera(ortho);
+  }
+
+  private restorePreviousWallView(): void {
+    const previous = this.previousWallView;
+    if (!previous) return;
+    this.previousWallView = null;
+    const { camera } = previous;
+    this.cameraRig.position.copy(previous.rigPosition);
+    this.cameraRig.quaternion.copy(previous.rigQuaternion);
+    camera.position.copy(previous.localPosition);
+    camera.quaternion.copy(previous.localQuaternion);
+    if (camera instanceof THREE.OrthographicCamera) {
+      camera.top = previous.orthographicHalfHeight;
+      camera.bottom = -camera.top;
+      camera.zoom = previous.orthographicZoom;
+      this.resizeOrthographic(camera);
+    }
+    this.activateCamera(camera);
+  }
+
+  private zoomMeasurementView(factor: number): void {
+    if (!(this.camera instanceof THREE.OrthographicCamera) || !this.canChangeMeasurementView()) return;
+    this.camera.zoom = THREE.MathUtils.clamp(this.camera.zoom * factor, 1 / 64, 64);
+    this.camera.updateProjectionMatrix();
   }
 
   private startAnimationLoop() {
@@ -683,6 +823,8 @@ export class SplatViewer {
     // then the per-world registry itself is dropped with the world. Persisted
     // records stay scene-keyed so the same scene can be restored on reload.
     this.clearAnnotationVisuals({ removeMetadata: false });
+    this.restorePreviousWallView();
+    this.setMeasurementProjection("perspective");
     this.spatialRegistry = null;
     this.annotationMetadataStore = null;
     this.objectHighlighter?.dispose();
@@ -1423,7 +1565,7 @@ export class SplatViewer {
     }
     const viewport = this.renderer.domElement.getBoundingClientRect();
     if (viewport.width <= 0 || viewport.height <= 0 ||
-      Math.abs(this.camera.aspect - viewport.width / viewport.height) > 1e-3) {
+      Math.abs(this.perspectiveCamera.aspect - viewport.width / viewport.height) > 1e-3) {
       console.warn("[subtract-brush] The active camera projection does not match the rendered canvas viewport.");
       return false;
     }
@@ -1536,7 +1678,7 @@ export class SplatViewer {
     }
     const viewport = this.renderer.domElement.getBoundingClientRect();
     if (viewport.width <= 0 || viewport.height <= 0 ||
-      Math.abs(this.camera.aspect - viewport.width / viewport.height) > 1e-3) return false;
+      Math.abs(this.perspectiveCamera.aspect - viewport.width / viewport.height) > 1e-3) return false;
     const label = owner.getLabelForObject(objectId);
     const labelDelta = owner.getTransform(objectId);
     const identity = new THREE.Matrix4();
@@ -2459,12 +2601,29 @@ export class SplatViewer {
 
   public installSurfaceMeasurement(create: (host: SurfaceMeasurementHost) => SurfaceMeasurement): void {
     if (!import.meta.env.DEV || this.surfaceMeasurement) return;
+    const viewer = this;
+    this.renderer.domElement.addEventListener("wheel", (event) => {
+      if (!(this.camera instanceof THREE.OrthographicCamera)) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      const pixels = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? window.innerHeight : 1);
+      this.zoomMeasurementView(Math.exp(-0.002 * pixels));
+    }, { capture: true, passive: false });
     this.surfaceMeasurement = create({
       scene: this.scene,
-      camera: this.camera,
+      get camera() { return viewer.camera; },
       canvas: this.renderer.domElement,
+      canChangeView: () => this.canChangeMeasurementView(),
+      setProjection: (mode, target) => this.setMeasurementProjection(mode, target),
+      faceWall: (plane, corners, topInset) => this.faceMeasuredWall(plane, corners, topInset),
+      hasPreviousView: () => this.previousWallView !== null,
+      restoreView: () => {
+        if (this.canChangeMeasurementView()) this.restorePreviousWallView();
+      },
+      zoomView: (factor) => this.zoomMeasurementView(factor),
       liveWorld: () => this.liveWorldState(),
       capture: () => {
+        this.camera.updateWorldMatrix(true, false);
         const pose = this.camera.matrixWorld.elements.slice();
         const projection = this.camera.projectionMatrix.elements.slice();
         const binding = this.captureBoundSnapshot();
@@ -2484,12 +2643,9 @@ export class SplatViewer {
         const { pointerControls, fpsMovement } = this.controls;
         const pointer = pointerControls.enable;
         const movement = fpsMovement.enable;
-        this.cameraOrientTarget = null;
+        this.stopCameraMotion();
         this.measurementViewLocked = true;
         pointerControls.enable = fpsMovement.enable = false;
-        pointerControls.scroll.set(0, 0, 0);
-        pointerControls.moveVelocity.set(0, 0, 0);
-        pointerControls.rotateVelocity.set(0, 0, 0);
         return () => {
           pointerControls.enable = pointer;
           fpsMovement.enable = movement;
@@ -2794,5 +2950,6 @@ if (import.meta.env.DEV && new URLSearchParams(window.location.search).get("seg"
 }
 
 if (import.meta.env.DEV && new URLSearchParams(window.location.search).get("wallMeasure") === "1") {
-  void import("./measurement/bootstrap.ts").then((module) => module.installSurfaceMeasurement(viewer));
+  void import("./measurement/bootstrap.ts").then((module) =>
+    module.installSurfaceMeasurement(viewer, buildAnnotateEndpoint(API_BASE_URL), BYPASS_TUNNEL_REMINDER));
 }

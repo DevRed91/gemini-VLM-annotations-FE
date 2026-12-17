@@ -26,6 +26,38 @@
   margin-left: 6px;
 }
 
+.surface-measurement-view {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.surface-measurement-view label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.surface-measurement-view select {
+  border: 1px solid #51757f;
+  border-radius: 5px;
+  padding: 5px 7px;
+  background: #1b3944;
+  color: inherit;
+  font: inherit;
+}
+
+.surface-measurement-view button + button {
+  margin-left: 0;
+}
+
+.surface-measurement-view :disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
 .surface-measurement-reference:not([hidden]) {
   display: flex;
   flex-wrap: wrap;
@@ -66,4 +98,72 @@
 .surface-measurement-dot.is-anchored {
   background: #6ff4ff;
   color: #101c25;
+}
+
+.surface-measurement-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.surface-measurement-actions button + button {
+  margin-left: 0;
+}
+
+.surface-measurement-actions > button:first-child:not(:disabled) {
+  background: #92e8ee;
+  color: #101c25;
+}
+
+.surface-measurement-actions :disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.surface-measurement-more summary {
+  padding: 5px 7px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.surface-measurement-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 50%;
+  transform: translateX(-50%);
+  box-sizing: border-box;
+  width: min(290px, 92vw);
+  padding: 10px;
+  border: 1px solid #4b6b75;
+  border-radius: 8px;
+  background: #101c25;
+}
+
+.surface-measurement-more:not([open]) .surface-measurement-menu {
+  display: none;
+}
+
+.surface-measurement-dimension {
+  position: fixed;
+  z-index: 58;
+  transform: translate(-50%, -50%);
+  padding: 3px 7px;
+  border: 1px solid #6ff4ff;
+  border-radius: 5px;
+  background: #101c25;
+  color: #e5fbff;
+  font: 12px/1.35 system-ui, sans-serif;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.surface-measurement-edge {
+  position: fixed;
+  z-index: 58;
+  height: 3px;
+  transform-origin: left center;
+  background: #ffd079;
+  box-shadow: 0 0 3px #101c25;
+  pointer-events: none;
 }

@@ -20,7 +20,8 @@ export interface CameraSample {
   /** World-space camera orientation, unit quaternion [x, y, z, w]. */
   readonly quaternion: readonly [number, number, number, number];
   /** Projection state that changes which ray a pixel maps to. */
-  readonly fov: number;
+  readonly fov: number | null;
+  readonly orthographicHeight?: number;
   readonly aspect: number;
   readonly zoom: number;
   readonly near: number;
@@ -34,7 +35,7 @@ export interface SettleConfig {
   readonly positionTolerance: number;
   /** Radians. 1e-4 rad ≈ 0.006°. */
   readonly orientationTolerance: number;
-  /** Absolute tolerance on fov (degrees), aspect, zoom, near, far. */
+  /** Absolute tolerance on projection settings. */
   readonly configTolerance: number;
 }
 
@@ -77,7 +78,8 @@ export function poseChange(a: CameraSample, b: CameraSample): PoseChange {
     ),
     orientation: quaternionAngle(a.quaternion, b.quaternion),
     config: Math.max(
-      Math.abs(a.fov - b.fov),
+      a.fov === null || b.fov === null ? (a.fov === b.fov ? 0 : Infinity) : Math.abs(a.fov - b.fov),
+      Math.abs((a.orthographicHeight ?? 0) - (b.orthographicHeight ?? 0)),
       Math.abs(a.aspect - b.aspect),
       Math.abs(a.zoom - b.zoom),
       Math.abs(a.near - b.near),

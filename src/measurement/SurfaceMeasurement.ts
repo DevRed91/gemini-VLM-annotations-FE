@@ -2,14 +2,24 @@ import * as THREE from "three";
 import { disposeObjectTree } from "../diagnostics/markers.ts";
 import { assertBindingCurrent, assertPoseUnchanged, snapshotSplatRay, type LiveWorldState, type SnapshotBinding } from "../viewer/SnapshotBinding.ts";
 import { generateSnapshotRay, projectSnapshotPoint } from "../viewer/ViewSnapshot.ts";
-import { proposeWall } from "./proposeWall.ts";
+import { minProposedCornerIncidence, nearViewportEdge, proposeWall, verifyWallOutline, WallEdgeIssue, type WallExtents } from "./proposeWall.ts";
+import type { WallDetector } from "./requestWallRegion.ts";
 import { snapWallCorner } from "./snapWallCorner.ts";
 import { boundarySamples, fitWallPlane, intersectWall, isConvexQuad, measureWall, planeMatchesSeed, type Point2, type WallPlane } from "./geometry.ts";
 
+export type ViewerCamera = THREE.PerspectiveCamera | THREE.OrthographicCamera;
+export type ProjectionMode = "perspective" | "orthographic";
+
 export interface SurfaceMeasurementHost {
   scene: THREE.Scene;
-  camera: THREE.PerspectiveCamera;
+  readonly camera: ViewerCamera;
   canvas: HTMLCanvasElement;
+  canChangeView(): boolean;
+  setProjection(mode: ProjectionMode, target?: THREE.Vector3): void;
+  faceWall(plane: WallPlane, corners: readonly THREE.Vector3[], topInset: number): void;
+  hasPreviousView(): boolean;
+  restoreView(): void;
+  zoomView(factor: number): void;
   acquireInput(): boolean;
   lockView(): () => void;
   assertGeometry(): void;
@@ -26,9 +36,19 @@ interface Draft {
   anchoredCorners: Set<number>;
   plane?: WallPlane;
   maxDistance: number;
+  minCornerIncidence?: number;
+  proposalRequest?: AbortController;
+  search?: WallSearch;
 }
 
-type Stage = "off" | "seed" | "corners" | "fitting" | "edit" | "confirmed" | "reference";
+interface WallSearch {
+  binding: SnapshotBinding;
+  plane: WallPlane;
+  origin: THREE.Vector3;
+  extents: WallExtents;
+}
+
+type Stage = "off" | "seed" | "corners" | "fitting" | "reframe" | "edit" | "confirmed" | "reference";
 
 const metersPerUnit = { ft: 0.3048, in: 0.0254, m: 1 };
 type ReferenceUnit = keyof typeof metersPerUnit;
@@ -62,6 +82,10 @@ export class SurfaceMeasurement {
 
   private stage: Stage = "off";
   private manual = false;
+  private manualFallback = false;
+  private adjusting = false;
+  private issue: WallEdgeIssue | null = null;
+  private recovery: { search: WallSearch; outline?: Pick<Draft, "corners" | "anchoredCorners"> } | null = null;
   private draft: Draft | null = null;
   private referenceMode: ReferenceMode = "set";
   private calibration: { binding: SnapshotBinding; scale: number; unit: ReferenceUnit; check?: string } | null = null;
@@ -71,18 +95,30 @@ export class SurfaceMeasurement {
     corners: THREE.Vector3[];
     anchoredCorners: Set<number>;
     dimensions: ReturnType<typeof measureWall>;
+    search?: WallSearch;
   } | null = null;
   private polygon: THREE.Mesh | null = null;
   private outline: THREE.LineLoop | null = null;
   private press: { id: number; x: number; y: number; moved: boolean } | null = null;
-  private drag: { id: number; corner: number; offset: Point2 } | null = null;
+  private drag: { id: number; corner: number; offset: Point2; moved: boolean } | null = null;
   private readonly panel = document.createElement("section");
   private readonly status = document.createElement("output");
   private readonly toggle = document.createElement("button");
   private readonly action = document.createElement("button");
   private readonly editCorners = document.createElement("button");
-  private readonly snapCorners = document.createElement("button");
-  private readonly referenceActions = document.createElement("div");
+  private readonly reframe = document.createElement("button");
+  private readonly manualCorners = document.createElement("button");
+  private readonly manualOption = document.createElement("button");
+  private readonly scaleActions = document.createElement("div");
+  private readonly more = document.createElement("details");
+  private readonly dimensions = Array.from({ length: 2 }, () => document.createElement("span"));
+  private readonly edgeHint = document.createElement("span");
+  private readonly faceWall = document.createElement("button");
+  private readonly returnView = document.createElement("button");
+  private readonly projection = document.createElement("select");
+  private readonly zoomIn = document.createElement("button");
+  private readonly zoomOut = document.createElement("button");
+  private readonly setReference = document.createElement("button");
   private readonly checkReference = document.createElement("button");
   private readonly clearReference = document.createElement("button");
   private readonly referenceForm = document.createElement("form");
@@ -90,29 +126,88 @@ export class SurfaceMeasurement {
   private readonly referenceUnit = document.createElement("select");
   private readonly dots = Array.from({ length: 5 }, () => document.createElement("span"));
 
-  constructor(private readonly host: SurfaceMeasurementHost) {
+  constructor(private readonly host: SurfaceMeasurementHost, private readonly detectWall: WallDetector) {
     this.group.name = "surface-measurement";
     this.panel.className = "surface-measurement";
     this.panel.setAttribute("aria-label", "Surface Measurement");
     this.status.setAttribute("aria-live", "polite");
-    this.toggle.type = this.action.type = this.editCorners.type = this.snapCorners.type = "button";
-    this.editCorners.textContent = "Edit corners";
-    this.editCorners.onclick = () => this.reopenCorners();
-    this.snapCorners.textContent = "Snap to wall surface";
-    this.snapCorners.onclick = () => void this.snapDraftCorners();
-    const setReference = document.createElement("button");
-    setReference.type = this.checkReference.type = this.clearReference.type = "button";
-    setReference.textContent = "Set reference measurement";
+    this.toggle.type = this.action.type = this.editCorners.type = this.manualCorners.type = this.reframe.type = "button";
+    this.editCorners.textContent = "Adjust corners";
+    this.editCorners.onclick = () => {
+      if (this.stage === "confirmed") this.reopenCorners();
+      else if (this.draft) {
+        this.adjusting = true;
+        this.drawDots(this.draft);
+        this.show("edit", this.issue?.message ?? "Drag a corner to align it with the wall.");
+      }
+    };
+    this.reframe.textContent = "Reframe";
+    this.reframe.onclick = () => {
+      const draft = this.draft;
+      if (!draft?.search || !this.issue) return;
+      this.pauseForReframe(draft.search, this.issue, draft);
+    };
+    this.manualCorners.textContent = "Mark corners manually";
+    this.manualCorners.onclick = () => {
+      this.recovery = null;
+      this.issue = null;
+      this.clearOverlay();
+      this.manual = true;
+      this.more.open = false;
+      this.show("seed", "Click exposed wall, then mark its four corners.");
+    };
+    this.faceWall.type = this.returnView.type = this.zoomIn.type = this.zoomOut.type = "button";
+    this.faceWall.textContent = "Face wall";
+    this.faceWall.onclick = () => this.alignViewToWall();
+    this.returnView.textContent = "Return to previous view";
+    this.returnView.onclick = () => this.host.restoreView();
+    this.projection.add(new Option("Perspective", "perspective"));
+    this.projection.add(new Option("Orthographic", "orthographic"));
+    this.projection.onkeydown = (event) => event.stopPropagation();
+    this.projection.onchange = () => {
+      const corners = this.confirmed?.corners;
+      const target = corners?.reduce((sum, point) => sum.add(point), new THREE.Vector3())
+        .divideScalar(corners.length);
+      this.host.setProjection(this.projection.value === "orthographic" ? "orthographic" : "perspective", target);
+      this.updateViewControls();
+    };
+    this.zoomIn.textContent = "+";
+    this.zoomOut.textContent = "−";
+    this.zoomIn.setAttribute("aria-label", "Zoom in");
+    this.zoomOut.setAttribute("aria-label", "Zoom out");
+    this.zoomIn.onclick = () => this.host.zoomView(1.2);
+    this.zoomOut.onclick = () => this.host.zoomView(1 / 1.2);
+    const viewActions = document.createElement("div");
+    viewActions.className = "surface-measurement-view";
+    const projectionLabel = document.createElement("label");
+    projectionLabel.append("Camera projection", this.projection);
+    viewActions.append(projectionLabel, this.zoomOut, this.zoomIn, this.faceWall, this.returnView);
+    this.setReference.type = this.checkReference.type = this.clearReference.type = "button";
+    this.setReference.textContent = "Set scale";
+    const changeScale = document.createElement("button");
+    changeScale.type = "button";
+    changeScale.textContent = "Change scale";
+    changeScale.onclick = this.setReference.onclick = () => this.beginReference("set");
     this.checkReference.textContent = "Check scale";
     this.clearReference.textContent = "Clear scale";
-    setReference.onclick = () => this.beginReference("set");
     this.checkReference.onclick = () => this.beginReference("check");
     this.clearReference.onclick = () => {
       this.calibration = null;
+      this.more.open = false;
       this.showDimensions();
     };
-    this.referenceActions.className = "surface-measurement-reference";
-    this.referenceActions.append(setReference, this.checkReference, this.clearReference);
+    this.scaleActions.className = "surface-measurement-reference";
+    this.scaleActions.append(changeScale, this.checkReference, this.clearReference);
+    this.more.className = "surface-measurement-more";
+    const summary = document.createElement("summary");
+    summary.textContent = "More options";
+    const menu = document.createElement("div");
+    menu.className = "surface-measurement-menu";
+    this.manualOption.type = "button";
+    this.manualOption.textContent = this.manualCorners.textContent;
+    this.manualOption.onclick = () => this.manualCorners.click();
+    menu.append(this.manualOption, this.scaleActions, viewActions);
+    this.more.append(summary, menu);
     this.referenceLength.type = "number";
     this.referenceLength.step = "any";
     this.referenceLength.required = true;
@@ -129,9 +224,17 @@ export class SurfaceMeasurement {
       event.preventDefault();
       this.applyReference();
     };
-    this.panel.append(this.toggle, this.editCorners, this.snapCorners, this.action,
-      this.referenceActions, this.referenceForm, this.status);
-    document.body.append(this.panel);
+    const actions = document.createElement("div");
+    actions.className = "surface-measurement-actions";
+    actions.append(this.action, this.editCorners, this.reframe, this.setReference, this.manualCorners, this.toggle, this.more);
+    this.panel.append(actions, this.referenceForm, this.status);
+    for (const label of this.dimensions) {
+      label.className = "surface-measurement-dimension";
+      label.hidden = true;
+    }
+    this.edgeHint.className = "surface-measurement-edge";
+    this.edgeHint.hidden = true;
+    document.body.append(this.panel, ...this.dimensions, this.edgeHint);
     for (const dot of this.dots) {
       dot.className = "surface-measurement-dot";
       dot.hidden = true;
@@ -139,29 +242,27 @@ export class SurfaceMeasurement {
     }
     this.show("off", "");
     this.toggle.onclick = () => {
-      if (this.draft && this.confirmed) {
+      if ((this.draft || this.recovery) && this.confirmed) {
         this.restoreConfirmed();
         return;
       }
       if (this.active) return this.exit();
       if (!host.acquireInput()) return this.show("off", "Close the active editing tool before measuring.");
       this.manual = false;
-      if (this.confirmed && this.calibration) this.showDimensions();
-      else if (this.confirmed) this.show("confirmed", "Click the measurement overlay to see its dimensions.");
-      else this.show("seed", "Click a visible wall to propose its corners.");
+      if (this.confirmed) this.showDimensions();
+      else this.show("seed", "Click an exposed part of the wall.");
     };
     this.action.onclick = () => {
-      if (this.stage === "seed") {
-        this.manual = true;
-        this.show("seed", "Click the exposed wall, then mark four corners in order.");
-      } else if (this.stage === "edit") this.confirm();
+      if (this.stage === "edit") this.confirm();
+      else if (this.stage === "reframe") this.recheckWall();
       else if (this.stage === "confirmed") {
         this.confirmed = null;
         this.manual = false;
         this.clearOverlay();
-        this.show("seed", "Click a visible wall to propose its corners.");
+        this.show("seed", "Click an exposed part of the wall.");
       }
     };
+
 
     const { canvas } = host;
     canvas.addEventListener("pointerdown", this.pointerDown, true);
@@ -169,7 +270,7 @@ export class SurfaceMeasurement {
     canvas.addEventListener("pointerup", this.pointerUp, true);
     canvas.addEventListener("pointercancel", this.pointerCancel, true);
     canvas.addEventListener("lostpointercapture", (event) => {
-      if (this.drag?.id === event.pointerId) this.drag = null;
+      if (this.drag?.id === event.pointerId) this.finishDrag();
     });
     canvas.addEventListener("wheel", (event) => {
       if (this.draft) this.consume(event);
@@ -182,9 +283,12 @@ export class SurfaceMeasurement {
       if (event.button === 0 && !press?.moved) this.click(event);
     }, true);
     window.addEventListener("keydown", (event) => {
-      if (event.key !== "Escape" || !this.active) return;
+      if (event.key !== "Escape" || (!this.active && !this.more.open)) return;
       this.consume(event);
-      if (this.stage === "reference") this.restoreConfirmed();
+      if (this.more.open) {
+        this.more.open = false;
+        summary.focus();
+      } else if (this.stage === "reference" || ((this.draft || this.recovery) && this.confirmed)) this.restoreConfirmed();
       else this.exit();
     }, true);
   }
@@ -197,30 +301,70 @@ export class SurfaceMeasurement {
 
   update(): void {
     if (this.draft) this.validate(this.draft);
+    this.updateViewControls();
+    this.updateOverlayLabels();
+  }
+
+  private updateViewControls(): void {
+    const orthographic = this.host.camera instanceof THREE.OrthographicCamera;
+    const disabled = !this.host.canChangeView();
+    const mode = orthographic ? "orthographic" : "perspective";
+    if (this.projection.value !== mode) this.projection.value = mode;
+    this.projection.disabled = this.zoomIn.disabled = this.zoomOut.disabled =
+      this.faceWall.disabled = this.returnView.disabled = disabled;
+    this.zoomIn.hidden = this.zoomOut.hidden = !orthographic;
+    this.faceWall.hidden = this.stage !== "confirmed";
+    this.scaleActions.hidden = this.stage !== "confirmed" || !this.calibration;
+    this.returnView.hidden = !this.host.hasPreviousView();
+  }
+
+  private alignViewToWall(): void {
+    const wall = this.confirmed;
+    if (!wall || this.stage !== "confirmed" || !this.host.canChangeView()) return;
+    try {
+      this.host.assertGeometry();
+      assertBindingCurrent(wall.binding, this.host.liveWorld());
+      const canvas = this.host.canvas.getBoundingClientRect();
+      this.more.open = false;
+      const topInset = (this.panel.getBoundingClientRect().bottom - canvas.top + 24) / canvas.height;
+      this.host.faceWall(wall.plane, wall.corners, THREE.MathUtils.clamp(topInset, 0, 0.5));
+      this.updateViewControls();
+    } catch (error) {
+      this.show("confirmed", (error as Error).message);
+    }
   }
 
   private show(stage: Stage, message: string): void {
+    if (this.stage !== stage) this.more.open = false;
     this.stage = stage;
     this.panel.dataset.stage = stage;
-    this.toggle.textContent = stage === "off" ? "Surface Measurement" :
+    this.toggle.textContent = stage === "off" ? "Measure wall" :
       stage === "reference" ? "Cancel reference" :
       stage === "confirmed" ? "Exit measurement" : this.confirmed ? "Cancel edits" : "Cancel measurement";
     this.toggle.setAttribute("aria-pressed", String(this.active));
-    this.action.textContent = stage === "seed" ? "Mark corners manually" : stage === "edit" ? "Confirm" : "Clear measurement";
-    this.action.hidden = stage !== "seed" && stage !== "edit" && stage !== "confirmed";
-    this.editCorners.hidden = stage !== "confirmed";
-    this.snapCorners.hidden = stage !== "edit";
-    this.referenceActions.hidden = stage !== "confirmed";
-    this.checkReference.hidden = this.clearReference.hidden = !this.calibration;
+    this.action.textContent = stage === "edit" ? "Accept" : stage === "reframe" ? "Recheck wall" : "Measure another wall";
+    this.action.hidden = stage !== "edit" && stage !== "reframe" && stage !== "confirmed";
+    this.action.disabled = stage === "edit" && (this.issue !== null || this.drag?.moved === true);
+    this.editCorners.hidden = stage !== "confirmed" && (stage !== "edit" || this.adjusting);
+    this.reframe.hidden = stage !== "edit" || !this.issue || !this.draft?.search;
+    this.manualCorners.hidden = stage !== "reframe" && (stage !== "seed" || this.manual || !this.manualFallback);
+    this.manualOption.hidden = stage !== "seed" || !this.manualCorners.hidden || this.manual;
+    this.more.hidden = stage === "fitting" || stage === "corners" || stage === "reference" || stage === "edit";
+    this.setReference.hidden = stage !== "confirmed" || !!this.calibration;
     this.referenceForm.hidden = stage !== "reference" || this.draft?.corners.length !== 2;
     this.status.textContent = message;
     this.status.hidden = !message;
+    this.updateViewControls();
+    this.updateOverlayLabels();
   }
 
   private exit(): void {
-    if (this.draft && this.confirmed) this.drawPolygon(this.confirmed.corners);
+    if (this.confirmed) this.drawPolygon(this.confirmed.corners);
     this.releaseDraft();
     this.press = null;
+    this.recovery = null;
+    this.issue = null;
+    this.manualFallback = false;
     if (!this.confirmed) this.clearOverlay();
     this.show("off", "");
   }
@@ -229,17 +373,22 @@ export class SurfaceMeasurement {
     const drag = this.drag;
     this.drag = null;
     if (drag && this.host.canvas.hasPointerCapture(drag.id)) this.host.canvas.releasePointerCapture(drag.id);
+    this.draft?.proposalRequest?.abort();
     this.draft?.unlock();
     this.draft = null;
+    this.adjusting = false;
     for (const dot of this.dots) dot.hidden = true;
   }
 
-  private restart(message: string): void {
+  private restart(message: string, guidance = " Click an exposed part of the wall to restart."): void {
     if (this.press) this.press.moved = true;
     if (this.confirmed) return this.restoreConfirmed(message);
     this.releaseDraft();
+    this.recovery = null;
+    this.issue = null;
+    this.manualFallback = !this.manual;
     this.clearOverlay();
-    this.show("seed", `${message} Click an exposed part of the wall to restart.`);
+    this.show("seed", message + guidance);
   }
 
   private validate(draft: Draft): boolean {
@@ -263,7 +412,7 @@ export class SurfaceMeasurement {
     if (!event.isPrimary || event.button !== 0) return;
     this.press = { id: event.pointerId, x: event.clientX, y: event.clientY, moved: false };
     const draft = this.draft;
-    if (this.stage !== "edit" || !draft || !this.validate(draft)) return;
+    if (this.stage !== "edit" || !this.adjusting || !draft || !this.validate(draft)) return;
     const { width, height } = draft.binding.snapshot.viewport.rect;
     const point = this.normalized(event);
     const distances = draft.marks.map((mark) => Math.hypot((point.x - mark.x) * width, (point.y - mark.y) * height));
@@ -271,7 +420,7 @@ export class SurfaceMeasurement {
     if (nearest > 18) return;
     const corner = distances.indexOf(nearest);
     const mark = draft.marks[corner];
-    this.drag = { id: event.pointerId, corner, offset: { x: mark.x - point.x, y: mark.y - point.y } };
+    this.drag = { id: event.pointerId, corner, offset: { x: mark.x - point.x, y: mark.y - point.y }, moved: false };
     this.host.canvas.setPointerCapture(event.pointerId);
   };
 
@@ -293,12 +442,12 @@ export class SurfaceMeasurement {
     this.consume(event);
     if (this.drag?.id === event.pointerId) {
       this.moveCorner(event);
-      this.drag = null;
+      this.finishDrag();
     }
   };
 
   private pointerCancel = (event: PointerEvent): void => {
-    if (this.drag?.id === event.pointerId) this.drag = null;
+    if (this.drag?.id === event.pointerId) this.finishDrag();
     if (this.press?.id === event.pointerId) this.press = null;
   };
 
@@ -330,6 +479,10 @@ export class SurfaceMeasurement {
     } else if (this.stage === "corners" && this.draft && this.validate(this.draft)) {
       const draft = this.draft;
       const { width, height } = draft.binding.snapshot.viewport.rect;
+      if (nearViewportEdge(point, { width, height })) {
+        this.restart("A marked corner is too close to the viewport edge. Reframe so all four corners are visible.");
+        return;
+      }
       const marks = [...draft.marks, point];
       const pixels = marks.map(({ x, y }) => ({ x: x * width, y: y * height }));
       if (pixels.slice(0, -1).some((mark) => Math.hypot(mark.x - point.x * width, mark.y - point.y * height) < 8) ||
@@ -347,48 +500,154 @@ export class SurfaceMeasurement {
   }
 
   private async autoFit(draft: Draft, screenSeed: Point2): Promise<void> {
-    this.show("fitting", "Estimating visible wall corners…");
+    const request = new AbortController();
+    draft.proposalRequest = request;
+    this.show("fitting", "Asking Gemini to identify the clicked wall…");
     try {
       await new Promise<void>((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
       const { binding } = draft;
-      const hit = async (point: Point2): Promise<THREE.Vector3 | null> => {
-        if (this.draft !== draft || !this.validate(draft)) throw new Error("Selection cancelled.");
-        const result = snapshotSplatRay(binding, this.host.liveWorld(), point.x, point.y).intersection?.point ?? null;
-        await nextTask();
-        return result;
-      };
+      const { hit } = this.proposalHost(draft);
       const seed = await hit(screenSeed);
-      if (!seed) throw new Error("The click missed the wall.");
+      if (!seed) throw new Error("The click missed the wall. Try a visible part of the wall.");
+      const region = await this.detectWall(binding.snapshot, screenSeed, request.signal);
+      if (this.draft !== draft || !this.validate(draft)) return;
+      this.show("fitting", "Fitting the wall plane and checking all four edges…");
       const eye = new THREE.Vector3().copy(binding.snapshot.camera.position);
       const depth = eye.distanceTo(seed);
+      const projection = binding.snapshot.camera;
+      const searchScale = this.searchScale(draft, depth);
+      const footprint = projection.projectionKind === "orthographic"
+        ? 0.32 / Math.max(Math.abs(projection.projectionMatrix[0]), Math.abs(projection.projectionMatrix[5])) : 0.2 * depth;
       const samples: THREE.Vector3[] = [];
+      const stepX = Math.min(0.02, (region.right - region.left) / 5);
+      const stepY = Math.min(0.02, (region.bottom - region.top) / 5);
       for (let y = -2; y <= 2; y++) {
         for (let x = -2; x <= 2; x++) {
-          const point = { x: screenSeed.x + x * 0.02, y: screenSeed.y + y * 0.02 };
-          if (point.x < 0 || point.x > 1 || point.y < 0 || point.y > 1) continue;
+          const point = { x: screenSeed.x + x * stepX, y: screenSeed.y + y * stepY };
+          if (point.x < region.left || point.x > region.right ||
+              point.y < region.top || point.y > region.bottom) continue;
           const sample = await hit(point);
           if (sample) samples.push(sample);
         }
       }
-      const plane = fitWallPlane(samples, seed, eye, depth, depth * 0.2);
-      if (!planeMatchesSeed(plane, seed, depth, depth * 0.2)) throw new Error("Could not fit the clicked wall.");
-      const proposal = await proposeWall(plane, this.ray(draft, screenSeed), depth, {
-        hit,
-        project: (point) => {
-          const p = projectSnapshotPoint(binding.snapshot, point, binding.worldGeneration);
-          return p.normalized ? { x: p.normalized.u, y: p.normalized.v } : null;
-        },
-      });
+      const plane = fitWallPlane(samples, seed, eye, depth, footprint);
+      if (!planeMatchesSeed(plane, seed, depth, footprint)) throw new Error("Could not fit the clicked wall.");
+      const origin = intersectWall(this.ray(draft, screenSeed), plane, 4 * depth, minProposedCornerIncidence);
+      if (!origin) throw new Error("Face the wall more directly so its corners can be measured.");
+      draft.search = { binding, plane, origin, extents: {} };
+      const proposal = await proposeWall(plane, screenSeed, depth, region, this.proposalHost(draft),
+        searchScale, draft.search.extents, origin);
       if (this.draft !== draft || !this.validate(draft)) return;
-      draft.plane = plane;
-      draft.maxDistance = 4 * depth;
-      draft.marks = proposal.marks;
-      draft.corners = proposal.corners;
-      this.drawDots(draft);
-      this.drawPolygon(draft.corners);
-      this.show("edit", "Proposed wall corners. Drag the handles to align them, then confirm.");
+      this.preview(draft, draft.search, depth, proposal.marks, proposal.corners);
     } catch (error) {
-      if (this.draft === draft) this.restart(`${(error as Error).message} You can also mark corners manually.`);
+      if (this.draft !== draft) return;
+      if (error instanceof WallEdgeIssue && draft.search) this.pauseForReframe(draft.search, error);
+      else this.restart((error as Error).message, "");
+    } finally {
+      draft.proposalRequest = undefined;
+    }
+  }
+
+  private searchScale(draft: Draft, depth: number): number {
+    const camera = draft.binding.snapshot.camera;
+    return camera.projectionKind === "orthographic"
+      ? Math.max(1 / Math.abs(camera.projectionMatrix[0]), 1 / Math.abs(camera.projectionMatrix[5])) : depth;
+  }
+
+  private proposalHost(draft: Draft) {
+    const { binding } = draft;
+    return {
+      viewport: binding.snapshot.viewport.rect,
+      ray: (point: Point2) => this.ray(draft, point),
+      project: (point: THREE.Vector3): Point2 | null => {
+        const projected = projectSnapshotPoint(binding.snapshot, point, binding.worldGeneration);
+        return projected.normalized && !projected.outsideClipVolume
+          ? { x: projected.normalized.u, y: projected.normalized.v } : null;
+      },
+      hit: async (point: Point2): Promise<THREE.Vector3 | null> => {
+        if (this.draft !== draft || !this.validate(draft)) throw new Error("Selection cancelled.");
+        const hit = snapshotSplatRay(binding, this.host.liveWorld(), point.x, point.y).intersection?.point ?? null;
+        await nextTask();
+        return hit;
+      },
+    };
+  }
+
+  private preview(draft: Draft, search: WallSearch, depth: number, marks: Point2[], corners: THREE.Vector3[]): void {
+    draft.search = search;
+    draft.plane = search.plane;
+    draft.maxDistance = 4 * depth;
+    draft.minCornerIncidence = minProposedCornerIncidence;
+    draft.marks = marks;
+    draft.corners = corners;
+    this.recovery = null;
+    this.issue = null;
+    this.drawPolygon(corners);
+    this.drawDots(draft);
+    this.show("edit", "Review the dimensions.");
+  }
+
+  private pauseForReframe(search: WallSearch, error: WallEdgeIssue, outline?: Pick<Draft, "corners" | "anchoredCorners">): void {
+    this.releaseDraft();
+    this.recovery = { search, outline };
+    this.issue = error;
+    this.show("reframe", error.message);
+  }
+
+  private async recheckWall(): Promise<void> {
+    const recovery = this.recovery;
+    if (!recovery || this.stage !== "reframe") return;
+    const { search, outline } = recovery;
+    let unlock: (() => void) | undefined;
+    try {
+      this.host.assertGeometry();
+      assertBindingCurrent(search.binding, this.host.liveWorld());
+      unlock = this.host.lockView();
+      const binding = this.host.capture();
+      assertMeasurementView(binding, this.host);
+      const draft: Draft = { binding, unlock, seed: null, marks: [], corners: [],
+        anchoredCorners: new Set(outline?.anchoredCorners), maxDistance: 0 };
+      this.draft = draft;
+      const host = this.proposalHost(draft);
+      const seed = host.project(search.origin);
+      if (!seed || nearViewportEdge(seed, host.viewport)) {
+        this.releaseDraft();
+        this.show("reframe", "Keep the original wall in the view, then recheck.");
+        return;
+      }
+      const eye = new THREE.Vector3().copy(binding.snapshot.camera.position);
+      const depth = eye.distanceTo(search.origin);
+      this.show("fitting", "Rechecking the wall edges…");
+      try {
+        if (outline) {
+          await verifyWallOutline(search.plane, depth, outline.corners, host);
+          if (this.draft !== draft || !this.validate(draft)) return;
+          const marks = outline.corners.map(host.project);
+          if (!marks.every((mark): mark is Point2 => mark !== null && !nearViewportEdge(mark, host.viewport))) {
+            throw new WallEdgeIssue(this.issue?.edge ?? "top", "clipped");
+          }
+          this.preview(draft, search, depth, marks, outline.corners);
+        } else {
+          const proposal = await proposeWall(search.plane, seed, depth, undefined, host,
+            this.searchScale(draft, depth), search.extents, search.origin);
+          if (this.draft !== draft || !this.validate(draft)) return;
+          this.preview(draft, search, depth, proposal.marks, proposal.corners);
+        }
+      } catch (error) {
+        if (this.draft !== draft) return;
+        if (!(error instanceof WallEdgeIssue)) throw error;
+        // An unsupported edit can be corrected in the new view without starting over.
+        const marks = outline?.corners.map(host.project);
+        if (outline && error.reason === "unsupported" && marks?.every((mark): mark is Point2 => mark !== null && !nearViewportEdge(mark, host.viewport))) {
+          this.adjusting = true;
+          this.preview(draft, search, depth, marks, outline.corners);
+          this.issue = error;
+          this.show("edit", error.message);
+        } else this.pauseForReframe(search, error, outline);
+      }
+    } catch (error) {
+      if (!this.draft) unlock?.();
+      this.restart((error as Error).message);
     }
   }
 
@@ -429,8 +688,12 @@ export class SurfaceMeasurement {
       if (!seed) throw new Error("The seed missed the wall. Click an exposed wall surface beside the opening.");
       const depth = eye.distanceTo(seed);
       const rays = marks.map((p) => this.ray(draft, p));
-      const directions = rays.map((ray) => new THREE.Vector3().copy(ray.direction));
-      const footprint = depth * Math.max(directions[0].distanceTo(directions[2]), directions[1].distanceTo(directions[3]));
+      // Orthographic rays have the same direction, so their origins give the
+      // spread across the selected region at any depth.
+      const orthographic = binding.snapshot.camera.projectionKind === "orthographic";
+      const offsets = rays.map((ray) => new THREE.Vector3().copy(orthographic ? ray.origin : ray.direction));
+      const footprint = (orthographic ? 1 : depth) *
+        Math.max(offsets[0].distanceTo(offsets[2]), offsets[1].distanceTo(offsets[3]));
       const beforeFit = performance.now();
       let plane: WallPlane | undefined;
       try {
@@ -463,9 +726,9 @@ export class SurfaceMeasurement {
       if (!corners.every((p) => p !== null)) throw new Error("The corner rays meet the wall at an unstable angle or distance.");
       measureWall(corners, plane);
       draft.corners = corners;
-      this.drawDots(draft);
       this.drawPolygon(corners);
-      this.show("edit", "Drag corners to adjust the depth-independent overlay, then confirm.");
+      this.drawDots(draft);
+      this.show("edit", "Review the dimensions.");
       console.info("[Surface Measurement]", { samples: samples.length, castMs, fitMs, elapsedMs: performance.now() - started });
     } catch (error) {
       if (this.draft === draft) this.restart((error as Error).message);
@@ -484,77 +747,80 @@ export class SurfaceMeasurement {
     const point = { x: pointer.x + drag.offset.x, y: pointer.y + drag.offset.y };
     const current = draft.marks[drag.corner];
     if (Math.hypot(current.x - point.x, current.y - point.y) < 1e-6) return;
-    if (!(point.x >= 0 && point.x <= 1 && point.y >= 0 && point.y <= 1)) return;
-    const next = intersectWall(this.ray(draft, point), draft.plane, draft.maxDistance);
-    const corners = draft.corners.slice();
-    if (next) {
-      corners[drag.corner] = next;
-      try {
-        measureWall(corners, draft.plane);
-        draft.corners = corners;
-        draft.marks[drag.corner] = point;
-        draft.anchoredCorners.delete(drag.corner);
-        this.drawDots(draft);
-        this.drawPolygon(corners);
-        this.show("edit", "Drag corners to adjust the depth-independent overlay, then confirm.");
-        return;
-      } catch {
-        // Keep the last valid corner position.
-      }
+    if (nearViewportEdge(point, draft.binding.snapshot.viewport.rect)) {
+      this.show("edit", "Keep all four corners inside the view.");
+      return;
     }
-    this.show("edit", "Keep the four corners separate and the polygon convex.");
+    const next = intersectWall(this.ray(draft, point), draft.plane, draft.maxDistance, draft.minCornerIncidence);
+    if (!next) {
+      this.show("edit", "The corner meets the wall at an unstable angle or distance. Reframe if needed.");
+      return;
+    }
+    const corners = draft.corners.slice();
+    corners[drag.corner] = next;
+    try {
+      measureWall(corners, draft.plane);
+    } catch {
+      this.show("edit", "Keep the four corners separate and the polygon convex.");
+      return;
+    }
+    drag.moved = true;
+    draft.corners = corners;
+    draft.marks[drag.corner] = point;
+    draft.anchoredCorners.delete(drag.corner);
+    this.drawDots(draft);
+    this.drawPolygon(corners);
+    this.action.disabled = true;
+    this.updateOverlayLabels();
   }
 
-  private async snapDraftCorners(): Promise<void> {
-    const draft = this.draft;
-    if (this.stage !== "edit" || this.drag || !draft?.plane || !this.validate(draft)) return;
+  private finishDrag(): void {
+    const drag = this.drag;
+    this.drag = null;
+    if (drag?.moved && this.draft?.plane) void this.refineCorner(this.draft, drag.corner);
+  }
+
+  private async refineCorner(draft: Draft, index: number): Promise<void> {
     const { binding, plane } = draft;
-    this.show("fitting", "Checking Gaussian surface depth near each corner…");
+    if (!plane || !this.validate(draft)) return;
+    this.show("fitting", "Checking the adjusted corner…");
     try {
-      await new Promise<void>((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
+      const host = this.proposalHost(draft);
       const eye = new THREE.Vector3().copy(binding.snapshot.camera.position);
       const diagonal = Math.max(draft.corners[0].distanceTo(draft.corners[2]), draft.corners[1].distanceTo(draft.corners[3]));
-      const corners = [...draft.corners];
-      const marks = [...draft.marks];
-      const anchoredCorners = new Set(draft.anchoredCorners);
-      const hit = async (mark: Point2): Promise<THREE.Vector3 | null> => {
-        if (this.draft !== draft || !this.validate(draft)) throw new Error("Selection cancelled.");
-        const expected = intersectWall(this.ray(draft, mark), plane, draft.maxDistance);
+      const tolerance = Math.min(0.0075 * eye.distanceTo(draft.corners[index]), 0.0125 * diagonal);
+      const anchor = await snapWallCorner(draft.marks[index], host.viewport, plane, tolerance, async (mark) => {
+        if (nearViewportEdge(mark, host.viewport)) return null;
+        const expected = intersectWall(host.ray(mark), plane, draft.maxDistance, draft.minCornerIncidence);
         if (!expected) return null;
-        const point = snapshotSplatRay(binding, this.host.liveWorld(), mark.x, mark.y).intersection?.point ?? null;
-        await nextTask();
-        return point && expected.distanceTo(point) <= 0.035 * diagonal ? point : null;
-      };
-      for (const [index, mark] of draft.marks.entries()) {
-        if (anchoredCorners.has(index)) continue;
-        // Keep the search near the selected wall to reject foreground objects and other surfaces.
-        const tolerance = Math.min(0.0075 * eye.distanceTo(corners[index]), 0.0125 * diagonal);
-        const anchor = await snapWallCorner(mark, binding.snapshot.viewport.rect, plane, tolerance, hit);
-        if (!anchor) continue;
-        const previousCorner = corners[index];
+        const hit = await host.hit(mark);
+        return hit && expected.distanceTo(hit) <= 0.035 * diagonal ? hit : null;
+      });
+      if (this.draft !== draft || !this.validate(draft)) return;
+      if (anchor) {
+        const corners = draft.corners.slice();
         corners[index] = anchor.point;
         try {
-          // Dimensions are taken in the fitted wall plane even when a hit has a small depth offset.
           measureWall(corners, plane);
+          draft.corners = corners;
+          draft.marks[index] = anchor.mark;
+          draft.anchoredCorners.add(index);
         } catch {
-          corners[index] = previousCorner;
-          continue;
+          // Keep the original mark if a nearby hit would make the outline invalid.
         }
-        marks[index] = anchor.mark;
-        anchoredCorners.add(index);
       }
-      if (this.draft !== draft || !this.validate(draft)) return;
-      draft.corners = corners;
-      draft.marks = marks;
-      draft.anchoredCorners = anchoredCorners;
       this.drawDots(draft);
-      this.drawPolygon(corners);
-      const remaining = 4 - anchoredCorners.size;
-      this.show("edit", remaining
-        ? `${anchoredCorners.size} of 4 corners anchored. Confirm and reopen from a clearer view to try the rest.`
-        : "All four corners anchored to the wall surface. Confirm to apply.");
+      this.drawPolygon(draft.corners);
+      if (draft.search) await verifyWallOutline(plane, eye.distanceTo(draft.search.origin), draft.corners, host);
+      if (this.draft !== draft || !this.validate(draft)) return;
+      this.issue = null;
+      this.show("edit", "Review the dimensions.");
     } catch (error) {
-      if (this.draft === draft) this.show("edit", (error as Error).message);
+      if (this.draft !== draft) return;
+      if (error instanceof WallEdgeIssue) {
+        this.issue = error;
+        this.show("edit", error.message);
+      } else this.restart((error as Error).message);
     }
   }
 
@@ -574,21 +840,24 @@ export class SurfaceMeasurement {
       const marks: Point2[] = [];
       for (const corner of corners) {
         const projection = projectSnapshotPoint(binding.snapshot, corner, binding.worldGeneration);
-        if (!projection.normalized || projection.outsideClipVolume) {
-          throw new Error("Move the camera until all four corners are in view, then try Edit corners again.");
+        const mark = projection.normalized && { x: projection.normalized.u, y: projection.normalized.v };
+        if (!mark || projection.outsideClipVolume || nearViewportEdge(mark, binding.snapshot.viewport.rect)) {
+          throw new Error("Move the camera until every corner is fully visible, then choose Adjust corners.");
         }
-        marks.push({ x: projection.normalized.u, y: projection.normalized.v });
+        marks.push(mark);
       }
       const draft = {
         binding, unlock, seed: null, marks, corners, plane, maxDistance,
-        anchoredCorners: new Set(confirmed.anchoredCorners),
+        anchoredCorners: new Set(confirmed.anchoredCorners), search: confirmed.search,
+        minCornerIncidence: confirmed.search ? minProposedCornerIncidence : undefined,
       };
-      if (marks.some((mark) => !intersectWall(this.ray(draft, mark), plane, maxDistance))) {
-        throw new Error("Face the wall more directly, then try Edit corners again.");
+      if (marks.some((mark) => !intersectWall(this.ray(draft, mark), plane, maxDistance, draft.minCornerIncidence))) {
+        throw new Error("Face the wall more directly, then choose Adjust corners.");
       }
       this.draft = draft;
+      this.adjusting = true;
       this.drawDots(draft);
-      this.show("edit", "Drag the handles to the wall edges, then confirm.");
+      this.show("edit", "Drag a corner to align it with the wall.");
     } catch (error) {
       unlock?.();
       this.show("confirmed", (error as Error).message);
@@ -597,6 +866,8 @@ export class SurfaceMeasurement {
 
   private restoreConfirmed(message?: string): void {
     this.releaseDraft();
+    this.recovery = null;
+    this.issue = null;
     if (!this.confirmed) return;
     this.drawPolygon(this.confirmed.corners);
     if (message) this.show("confirmed", `${message} Your previous measurement is still selected.`);
@@ -605,9 +876,13 @@ export class SurfaceMeasurement {
 
   private confirm(): void {
     const draft = this.draft;
-    if (!draft?.plane || !this.validate(draft)) return;
-    const { binding, corners, plane, anchoredCorners } = draft;
-    this.confirmed = { binding, corners, plane, anchoredCorners, dimensions: measureWall(corners, plane) };
+    if (this.stage !== "edit" || this.issue || this.drag?.moved || !draft?.plane || !this.validate(draft)) return;
+    if (draft.marks.some((mark) => nearViewportEdge(mark, draft.binding.snapshot.viewport.rect))) {
+      this.show("edit", "A corner is too close to the viewport edge. Edit it or reframe before confirming.");
+      return;
+    }
+    const { binding, corners, plane, anchoredCorners, search } = draft;
+    this.confirmed = { binding, corners, plane, anchoredCorners, search, dimensions: measureWall(corners, plane) };
     this.releaseDraft();
     this.showDimensions();
   }
@@ -627,14 +902,10 @@ export class SurfaceMeasurement {
     if (!this.confirmed) return;
     this.validateCalibration();
     const { width, height, area } = this.confirmed.dimensions;
-    const scene = `Wall-local extents · Width ${width.toPrecision(3)} × height ${height.toPrecision(3)} scene units\nArea ${area.toPrecision(3)} scene units²`;
-    const calibration = this.calibration;
-    if (calibration) {
-      const result = `Estimated width ${(width * calibration.scale).toPrecision(3)} × height ${(height * calibration.scale).toPrecision(3)} ${calibration.unit}\nArea ${(area * calibration.scale ** 2).toPrecision(3)} ${calibration.unit}²`;
-      this.show("confirmed", result + (calibration.check ? `\n${calibration.check}` : ""));
-      return;
-    }
-    this.show("confirmed", scene);
+    const { scale = 1, unit = "scene units", check } = this.calibration ?? {};
+    const prefix = this.calibration ? "Estimated width" : "Width";
+    this.show("confirmed", `${prefix} ${(width * scale).toPrecision(3)} × height ${(height * scale).toPrecision(3)} ${unit}\nArea ${(area * scale ** 2).toPrecision(3)} ${unit}²` +
+      (check ? `\n${check}` : ""));
   }
 
   private beginReference(mode: ReferenceMode): void {
@@ -726,7 +997,8 @@ export class SurfaceMeasurement {
   private drawDots(draft: Draft): void {
     const { left, top, width, height } = draft.binding.snapshot.viewport.rect;
     this.dots.forEach((dot, index) => {
-      const point = index === 0 ? (draft.plane ? null : draft.seed) : draft.marks[index - 1];
+      const point = draft.plane && !this.adjusting ? null :
+        index === 0 ? (draft.plane ? null : draft.seed) : draft.marks[index - 1];
       dot.hidden = !point;
       if (!point) return;
       dot.style.left = `${left + width * point.x}px`;
@@ -736,13 +1008,64 @@ export class SurfaceMeasurement {
     });
   }
 
+  private updateOverlayLabels(): void {
+    const issue = this.stage === "reframe" || this.stage === "edit" ? this.issue : null;
+    const reviewing = this.stage === "edit" || (this.stage === "fitting" && this.adjusting);
+    const wall = this.stage === "confirmed" ? this.confirmed : reviewing ? this.draft : null;
+    const available = wall?.plane && wall.corners.length === 4 && (!issue || this.drag?.moved);
+    if (!available) for (const label of this.dimensions) label.hidden = true;
+    this.edgeHint.hidden = !issue;
+    if (!available && !issue) return;
+
+    const { camera, canvas } = this.host;
+    const { left, top, width, height } = canvas.getBoundingClientRect();
+    const screen = (point: THREE.Vector3): Point2 | null => {
+      const ndc = point.clone().project(camera);
+      return Math.abs(ndc.z) <= 1 && Math.abs(ndc.x) <= 1 && Math.abs(ndc.y) <= 1
+        ? { x: left + (ndc.x + 1) * width / 2, y: top + (1 - ndc.y) * height / 2 } : null;
+    };
+    if (issue) {
+      const segment = issue.segment?.map(screen);
+      const side = issue.edge;
+      const horizontal = side === "top" || side === "bottom";
+      const origin = { x: left + (side === "right" ? width - 6 : 6), y: top + (side === "bottom" ? height - 6 : 6) };
+      const visible = segment?.every((point) => point !== null) ? segment : undefined;
+      const start = visible?.[0] ?? origin;
+      const end = visible?.[1] ?? { x: origin.x + (horizontal ? width - 12 : 0), y: origin.y + (horizontal ? 0 : height - 12) };
+      this.edgeHint.style.left = `${start.x}px`;
+      this.edgeHint.style.top = `${start.y}px`;
+      this.edgeHint.style.width = `${Math.hypot(end.x - start.x, end.y - start.y)}px`;
+      this.edgeHint.style.transform = `rotate(${Math.atan2(end.y - start.y, end.x - start.x)}rad)`;
+
+    }
+    if (!wall?.plane || !available) return;
+    const { width: wallWidth, height: wallHeight } = measureWall(wall.corners, wall.plane);
+    const { scale = 1, unit = "scene units" } = this.calibration ?? {};
+    const edges = wall.corners.map((corner, index) => {
+      const end = wall.corners[(index + 1) % 4];
+      return { point: screen(corner.clone().lerp(end, 0.5)), slope: Math.abs(end.y - corner.y) / corner.distanceTo(end) };
+    }).sort((a, b) => a.slope - b.slope);
+    const widthPoint = edges.slice(0, 2).map(({ point }) => point).filter((point) => point !== null).sort((a, b) => b.y - a.y)[0];
+    const heightPoint = edges.slice(2).map(({ point }) => point).filter((point) => point !== null).sort((a, b) => b.x - a.x)[0];
+    [widthPoint, heightPoint].forEach((point, index) => {
+      const label = this.dimensions[index];
+      label.hidden = !point;
+      if (!point) return;
+      const value = index === 0 ? wallWidth : wallHeight;
+      const text = `${index === 0 ? "Width" : "Height"} ${this.calibration ? "≈" : ""}${(value * scale).toPrecision(3)} ${unit}`;
+      if (label.textContent !== text) label.textContent = text;
+      label.style.left = `${THREE.MathUtils.clamp(point.x, left + 85, left + width - 85)}px`;
+      label.style.top = `${THREE.MathUtils.clamp(point.y, top + 14, top + height - 14)}px`;
+    });
+  }
+
   private drawPolygon(corners: readonly THREE.Vector3[]): void {
     if (!this.polygon || !this.outline) {
       const position = new THREE.BufferAttribute(new Float32Array(12), 3);
       const fill = new THREE.BufferGeometry().setAttribute("position", position).setIndex([0, 1, 2, 0, 2, 3]);
       const outline = new THREE.BufferGeometry().setAttribute("position", position);
       this.polygon = new THREE.Mesh(fill, new THREE.MeshBasicMaterial({
-        color: 0x23cddd, side: THREE.DoubleSide, opacity: 0.16, transparent: true, depthTest: false, depthWrite: false,
+        color: 0x23cddd, side: THREE.DoubleSide, opacity: 0.035, transparent: true, depthTest: false, depthWrite: false,
       }));
       this.outline = new THREE.LineLoop(outline, new THREE.LineBasicMaterial({
         color: 0x6ff4ff, transparent: true, depthTest: false, depthWrite: false,

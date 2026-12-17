@@ -90,7 +90,7 @@ export class AnnotationDiagnostics {
    * state at click time and to capture validation-time state. Null only in
    * headless/legacy constructions; validation then reports the limitation.
    */
-  private readonly camera: THREE.Camera | null;
+  private camera: THREE.Camera | null;
   private readonly canvas: HTMLCanvasElement | null;
   private splat: THREE.Object3D | null = null;
   private readonly validationPanel: CoordinateValidationPanel | null;
@@ -145,6 +145,10 @@ export class AnnotationDiagnostics {
           ? captureSnapshot(this.camera, this.canvas, this.splat)
           : null,
     };
+  }
+
+  setCamera(camera: THREE.Camera): void {
+    this.camera = camera;
   }
 
   /** Track the current splat so click snapshots can freeze its world transform. */

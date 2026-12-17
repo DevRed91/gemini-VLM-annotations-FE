@@ -48,7 +48,7 @@ export const SCENE_F_SLOTS: readonly SceneFSlot[] = [
 export interface ScenePose {
   readonly position: readonly [number, number, number];
   readonly quaternion: readonly [number, number, number, number];
-  readonly fov?: number;
+  readonly fov?: number | null;
 }
 
 export interface SceneMatchTolerance {
