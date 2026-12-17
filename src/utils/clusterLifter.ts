@@ -87,7 +87,9 @@ export async function liftCluster(
   if (!splatToObb.elements.every(Number.isFinite)) {
     throw new RangeError("OBB and splat transforms must produce a finite mapping");
   }
-  const worldToExcludedObb = options.excludeObb ? options.excludeObb.getWorldMatrix().invert() : null;
+  const excludeObb = options.excludeObb;
+  const worldToExcludedObb = excludeObb ? excludeObb.getWorldMatrix().invert() : null;
+  const excludedHalf = excludeObb ? excludeObb.halfExtents : null;
 
   const half = obb.halfExtents;
   const hx = half.x + margin;
@@ -126,10 +128,9 @@ export async function liftCluster(
       return;
     }
 
-    if (worldToExcludedObb) {
+    if (worldToExcludedObb && excludedHalf) {
       world.copy(local).applyMatrix4(splat.matrixWorld);
       excludedLocal.copy(world).applyMatrix4(worldToExcludedObb);
-      const excludedHalf = options.excludeObb!.halfExtents;
       if (
         Math.abs(excludedLocal.x) <= excludedHalf.x &&
         Math.abs(excludedLocal.y) <= excludedHalf.y &&

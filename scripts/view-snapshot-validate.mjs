@@ -59,6 +59,7 @@ try {
     let readbackCount = 0;
     let renderElapsedMs = 0;
     let readbackElapsedMs = 0;
+    let readbackArgs = [];
     let worldMatrixAtRender;
     let projectionAtRender;
     renderer.render = (scene, camera) => {
@@ -72,6 +73,7 @@ try {
     };
     canvas.toDataURL = (...args) => {
       readbackCount += 1;
+      readbackArgs = args;
       const readbackStartedAt = performance.now();
       const result = originalReadback(...args);
       readbackElapsedMs += performance.now() - readbackStartedAt;
@@ -81,7 +83,7 @@ try {
     const captureStartedAt = performance.now();
     const snapshot = viewer.captureViewSnapshot();
     const captureElapsedMs = performance.now() - captureStartedAt;
-    const imageFromSameCanvasBuffer = originalReadback("image/jpeg", 0.7);
+    const imageFromSameCanvasBuffer = originalReadback(...readbackArgs);
     const captured = {
       isPromise: Boolean(snapshot && typeof snapshot.then === "function"),
       renderCount,

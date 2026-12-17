@@ -1,3 +1,4 @@
+import { cropSelection, requestVisualQa } from "./qa/visualSelection";
 /// <reference types="vite/client" />
 
 import * as THREE from "three";
@@ -65,6 +66,7 @@ import { defaultGaussianMaskColor } from "./utils/gaussianMaskManager";
 import { isNonLodSplat } from "./utils/gaussianIndexSupport";
 import { dispatchGeminiInference, isDemoInferenceSuppressed } from "./utils/inferenceSuppression";
 import type { SelectedMultiViewObject } from "./demo/multiViewDetection.ts";
+import type { SurfaceMeasurement, SurfaceMeasurementHost } from "./measurement/SurfaceMeasurement.ts";
 import { FloatingObjectPill, type TransformGizmoMode } from "./viewer/FloatingObjectPill.ts";
 import { BoxEditSession, type BoxEditCaptureView, type BoxEditResult } from "./viewer/BoxEditSession.ts";
 import { collectSelectionCenters, type SelectionCenters } from "./utils/boxEdit.ts";
@@ -276,6 +278,8 @@ export class SplatViewer {
   private chatController: ChatController | null = null;
   private readonly chatAnnotationSelection = new ChatAnnotationSelection();
   private cameraOrientTarget: THREE.Quaternion | null = null;
+  private surfaceMeasurement: SurfaceMeasurement | null = null;
+  private measurementViewLocked = false;
   private readonly disposedSplats = new WeakSet<SplatMesh>();
   private readonly geometricContext = new GeometricContextManager();
   private apartments: { id: string; obb: OBB; source?: THREE.Object3D; geomSize?: THREE.Vector3 }[] = [];
@@ -373,7 +377,7 @@ export class SplatViewer {
   private setupEventListeners() {
     window.addEventListener("resize", () => this.onWindowResize());
     window.addEventListener("keydown", (event) => {
-      if (this.brushSession) return;
+      if (this.brushSession || this.surfaceMeasurement?.active) return;
       if (event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
       const target = event.target;
       const typing = target instanceof HTMLElement &&
@@ -419,10 +423,13 @@ export class SplatViewer {
         this.animateT.value = 0;
       }
 
-      if (!this.activeTransformAnnotation && !this.brushSession) this.updateMobileControls(deltaTime, MOVE_SPEED);
+      if (!this.activeTransformAnnotation && !this.brushSession && !this.measurementViewLocked) {
+        this.updateMobileControls(deltaTime, MOVE_SPEED);
+      }
       this.updateAnnotationLabels();
       this.boxEditSession?.update();
       this.brushSession?.update();
+      this.surfaceMeasurement?.update();
       this.renderer.render(this.scene, this.camera);
     });
   }
@@ -430,7 +437,7 @@ export class SplatViewer {
   private setupClickInteraction() {
     this.renderer.domElement.addEventListener("click", (e) => {
       // Only trigger if a specific tool is active (optional)
-      if (!this.isSelecting || this.boxEditSession || this.brushSession) return;
+      if (!this.isSelecting || this.boxEditSession || this.brushSession || this.surfaceMeasurement?.active) return;
 
       const rect = this.renderer.domElement.getBoundingClientRect();
       const x = (e.clientX - rect.left) / rect.width;
@@ -481,6 +488,7 @@ export class SplatViewer {
     const btn = document.getElementById("annotationToolButton");
     if (btn) {
       btn.addEventListener("click", () => {
+        if (this.surfaceMeasurement?.active) return;
         btn.classList.toggle("active");
         // FIX: Toggle the state
         this.isSelecting = btn.classList.contains("active");
@@ -663,6 +671,7 @@ export class SplatViewer {
   }
 
   private clearWorldResources(): void {
+    this.surfaceMeasurement?.clearWorld();
     if (import.meta.env.DEV) diagnosticSession.onSceneChange();
     if (this.boxEditAnnotation) this.endBoxEdit(this.boxEditAnnotation, { reopen: false });
     if (this.brushAnnotation) this.endBrush(this.brushAnnotation, { reopen: false });
@@ -701,6 +710,7 @@ export class SplatViewer {
 
   /** Smoothly turns the camera (in place) to face an annotation's tag. */
   public orientCameraToAnnotation(annotationId: string): void {
+    if (this.measurementViewLocked) return;
     const annotation = this.annotations.find((a) => a.apartmentId === annotationId);
     if (!annotation) return;
     this.cameraRig.updateMatrixWorld(true);
@@ -1133,6 +1143,78 @@ export class SplatViewer {
       cardEditBtn.textContent = "Edit box";
       card.appendChild(cardEditBtn);
     }
+    let runVisualQa: (() => void) | undefined;
+    if (import.meta.env.VITE_LOCAL_VLM_QA === "true" && ENABLE_GAUSSIAN_HIGHLIGHTING && options.selectionOwner && options.transformObjectId && options.worldObb) {
+      const qaButton = document.createElement("button");
+      qaButton.type = "button";
+      qaButton.textContent = "Visual QA";
+      const qaResult = document.createElement("p");
+      qaResult.setAttribute("role", "status");
+      const dialog = document.createElement("dialog");
+      const dismiss = document.createElement("button");
+      dismiss.textContent = "Close";
+      dismiss.onclick = () => dialog.close();
+      const save = document.createElement("button");
+      save.textContent = "Save QA render";
+      save.disabled = true;
+      let savedRequest: object | undefined;
+      save.onclick = () => {
+        if (!savedRequest) return;
+        const url = URL.createObjectURL(new Blob([JSON.stringify([savedRequest])], { type: "application/json" }));
+        const link = document.createElement("a");
+        link.href = url; link.download = annotation.apartmentId + "-qa.json"; link.click();
+        URL.revokeObjectURL(url);
+      };
+      dialog.append(qaResult, save, dismiss);
+      dialog.addEventListener("close", () => dialog.remove());
+      const executeVisualQa = async () => {
+        if (!annotation.worldObb || !annotation.helper || !annotation.selectionOwner?.isHighlightVisible(annotation.transformObjectId!)) {
+          qaResult.textContent = "Show the selection highlight before running QA.";
+          return;
+        }
+        qaButton.disabled = true;
+        qaResult.textContent = "Reviewing selection…";
+        try {
+          const visibility = this.annotations.map(a => ({ helper: a.helper, visible: a.helper?.visible }));
+          const restore = this.hideAnnotationOverlays();
+          let selectedRenderBase64: string;
+          let croppedSelectedRenderBase64: string | undefined;
+          try {
+            annotation.helper.visible = true;
+            this.renderer.render(this.scene, this.camera);
+            selectedRenderBase64 = this.renderer.domElement.toDataURL("image/png");
+            croppedSelectedRenderBase64 = cropSelection(this.renderer.domElement, this.camera, annotation.worldObb);
+          } finally {
+            restore();
+            for (const entry of visibility) if (entry.helper && entry.visible !== undefined) entry.helper.visible = entry.visible;
+          }
+          const color = annotation.selectionOwner?.getIndexSelection(annotation.transformObjectId!)?.color;
+          const payload = {
+            annotationId: annotation.apartmentId, targetLabel: annotation.label ?? label,
+            highlightColor: color ? "#" + color.map(c => Math.round(c * 255).toString(16).padStart(2, "0")).join("") : "highlight",
+            selectedRenderBase64, croppedSelectedRenderBase64,
+          };
+          savedRequest = payload;
+          save.disabled = false;
+          const report = await requestVisualQa(API_BASE_URL, payload, BYPASS_TUNNEL_REMINDER);
+          qaResult.textContent = JSON.stringify(report, null, 2);
+          qaResult.style.whiteSpace = "pre-wrap";
+        } catch (error) {
+          qaResult.textContent = error instanceof Error ? error.message : "Visual QA failed";
+        } finally { qaButton.disabled = false; }
+      };
+      // Card and toolbar share this entry point so the result dialog always opens.
+      const openVisualQa = (event?: Event) => {
+        event?.stopPropagation();
+        if (qaButton.disabled) return;
+        if (!dialog.isConnected) document.body.append(dialog);
+        if (!dialog.open) dialog.showModal();
+        void executeVisualQa();
+      };
+      runVisualQa = () => openVisualQa();
+      qaButton.addEventListener("click", openVisualQa);
+      card.append(qaButton);
+    }
     card.appendChild(closeBtn);
 
     container.append(pin, labelButton, card);
@@ -1176,6 +1258,7 @@ export class SplatViewer {
     });
     if (canMove) {
       annotation.pill = new FloatingObjectPill(document.body, {
+        onVisualQa: runVisualQa,
         onModeChange: (mode) => this.setAnnotationTransformMode(annotation, mode),
         onReset: () => this.resetAnnotationTransform(annotation),
         onToggleHighlight: () => {
@@ -1207,7 +1290,7 @@ export class SplatViewer {
     }
     const toggleCard = (event: MouseEvent) => {
       event.stopPropagation();
-      if (this.brushSession) return;
+      if (this.brushSession || this.surfaceMeasurement?.active) return;
       if (canMove) {
         const pill = annotation.pill;
         if (!pill) return;
@@ -1326,6 +1409,7 @@ export class SplatViewer {
 
   /** Start a non-destructive draft over the active label's committed, effective centers. */
   public beginSubtractBrush(annotation: ViewerAnnotation): boolean {
+    if (this.surfaceMeasurement?.active) return false;
     const splat = this.currentSplat;
     const owner = annotation.selectionOwner;
     const objectId = annotation.transformObjectId;
@@ -1437,6 +1521,7 @@ export class SplatViewer {
   }
 
   public beginAddBrush(annotation: ViewerAnnotation): boolean {
+    if (this.surfaceMeasurement?.active) return false;
     const splat = this.currentSplat;
     const owner = annotation.selectionOwner;
     const objectId = annotation.transformObjectId;
@@ -1645,7 +1730,7 @@ export class SplatViewer {
    * gated behind Reset pose inside the session.
    */
   public beginBoxEdit(annotation: ViewerAnnotation): boolean {
-    if (this.brushSession) return false;
+    if (this.brushSession || this.surfaceMeasurement?.active) return false;
     const splat = this.currentSplat;
     const obb = annotation.worldObb;
     if (!splat || !obb || annotation.worldGeneration !== this.worldGeneration || !this.annotations.includes(annotation)) return false;
@@ -1850,6 +1935,7 @@ export class SplatViewer {
   }
 
   private attachAnnotationTransform(annotation: ViewerAnnotation): void {
+    if (this.surfaceMeasurement?.active) return;
     const splat = this.currentSplat;
     const initialObb = annotation.initialObb;
     const currentObb = annotation.currentObb;
@@ -1935,6 +2021,7 @@ export class SplatViewer {
   }
 
   private setAnnotationTransformMode(annotation: ViewerAnnotation, mode: TransformGizmoMode): void {
+    if (this.surfaceMeasurement?.active) return;
     annotation.transformMode = mode;
     if (!mode) {
       annotation.transformControls?.detach();
@@ -1956,6 +2043,7 @@ export class SplatViewer {
   }
 
   private resetAnnotationTransform(annotation: ViewerAnnotation): void {
+    if (this.surfaceMeasurement?.active) return;
     if (!annotation.initialObb || !annotation.selectionOwner || !annotation.transformObjectId) return;
     const isSelected = this.selectedTransformAnnotation === annotation;
     const wasMode = annotation.transformMode;
@@ -2355,6 +2443,7 @@ export class SplatViewer {
       hide(annotation.transformHelper);
     }
     hide(this.boxEditSession?.group);
+    hide(this.surfaceMeasurement?.group);
     return () => {
       for (const entry of hidden) entry.object.visible = entry.visible;
     };
@@ -2366,6 +2455,79 @@ export class SplatViewer {
       splat: this.currentSplat,
       splatLoaded: this.splatLoaded,
     };
+  }
+
+  public installSurfaceMeasurement(create: (host: SurfaceMeasurementHost) => SurfaceMeasurement): void {
+    if (!import.meta.env.DEV || this.surfaceMeasurement) return;
+    this.surfaceMeasurement = create({
+      scene: this.scene,
+      camera: this.camera,
+      canvas: this.renderer.domElement,
+      liveWorld: () => this.liveWorldState(),
+      capture: () => {
+        const pose = this.camera.matrixWorld.elements.slice();
+        const projection = this.camera.projectionMatrix.elements.slice();
+        const binding = this.captureBoundSnapshot();
+        assertPoseUnchanged(pose, binding.snapshot);
+        if (projection.some((value, i) => value !== binding.snapshot.camera.projectionMatrix[i])) {
+          throw new Error("The camera projection changed during capture.");
+        }
+        return binding;
+      },
+      acquireInput: () => {
+        if (this.boxEditSession || this.brushSession || this.activeTransformAnnotation) return false;
+        this.isSelecting = false;
+        document.getElementById("annotationToolButton")?.classList.remove("active");
+        return true;
+      },
+      lockView: () => {
+        const { pointerControls, fpsMovement } = this.controls;
+        const pointer = pointerControls.enable;
+        const movement = fpsMovement.enable;
+        this.cameraOrientTarget = null;
+        this.measurementViewLocked = true;
+        pointerControls.enable = fpsMovement.enable = false;
+        pointerControls.scroll.set(0, 0, 0);
+        pointerControls.moveVelocity.set(0, 0, 0);
+        pointerControls.rotateVelocity.set(0, 0, 0);
+        return () => {
+          pointerControls.enable = pointer;
+          fpsMovement.enable = movement;
+          this.measurementViewLocked = false;
+        };
+      },
+      assertGeometry: () => {
+        const splat = this.currentSplat;
+        if (!this.splatLoaded || !splat?.raycastable || !SplatMesh.isStaticInitialized || splat.context.numSplats.value <= 0) {
+          throw new Error("Wait for the scene to finish loading.");
+        }
+        splat.updateWorldMatrix(true, false);
+        const position = new THREE.Vector3(), scale = new THREE.Vector3();
+        const orientation = new THREE.Quaternion();
+        splat.matrixWorld.decompose(position, orientation, scale);
+        const uniformScale = (scale.x + scale.y + scale.z) / 3;
+        // Spark's regular GPU generator uses the mean world scale, while
+        // CPU raycasting uses the full world matrix.
+        const renderMatrix = new THREE.Matrix4().compose(position, orientation, scale.setScalar(uniformScale));
+        if (!(uniformScale > 0) || renderMatrix.elements.some((value, i) =>
+          !(Math.abs(value - splat.matrixWorld.elements[i]) <= 1e-6 * uniformScale))) {
+          throw new Error("The scene transform must be rigid or uniformly scaled to measure it.");
+        }
+        const mask = this.objectHighlighter?.mask;
+        // Spark raycasts packed/ext source geometry. Known tint modifiers only
+        // change RGB, except for the mask when an assigned label moves splats.
+        if (!isNonLodSplat(splat) || splat.covSplats || splat.skinning ||
+            splat.edits?.length || splat.rgbaDisplaceEdits || splat.splatRgba || splat.raycastIndices ||
+            splat.worldModifiers?.length || splat.covWorldModifiers?.length || splat.covObjectModifiers?.length ||
+            splat.objectModifiers?.some((modifier) => !mask?.ownsModifier(modifier) &&
+              !this.annotations.some((annotation) => annotation.fallbackTint?.ownsModifier(modifier)))) {
+          throw new Error("The scene uses modifiers or geometry unsupported by Surface Measurement.");
+        }
+        if (splat.objectModifiers?.some((modifier) => mask?.ownsModifier(modifier)) && mask?.hasTransformedMembers()) {
+          throw new Error("Reset moved objects before measuring the scene.");
+        }
+      },
+    });
   }
 
   /**
@@ -2559,6 +2721,11 @@ if (import.meta.env.DEV) {
       return v.renderer.domElement.toDataURL("image/png");
     },
     captureViewSnapshot() { return viewer.captureViewSnapshot(); },
+    /** Explicit semantic suggestions for existing groups and caller-supplied renders. */
+    async labelGroups(groups: import("./qa/semanticLabels").GroupLabelInput[]) {
+      const { requestGroupLabels } = await import("./qa/semanticLabels");
+      return requestGroupLabels(API_BASE_URL, groups, BYPASS_TUNNEL_REMINDER);
+    },
     async inject(
       label: string,
       box: [number, number, number, number],
@@ -2624,4 +2791,8 @@ if (import.meta.env.DEV && new URLSearchParams(window.location.search).get("seg"
   void import("./segmentation/bootstrap.ts").then((module) =>
     module.installSegmentation(viewer, API_BASE_URL, BYPASS_TUNNEL_REMINDER),
   );
+}
+
+if (import.meta.env.DEV && new URLSearchParams(window.location.search).get("wallMeasure") === "1") {
+  void import("./measurement/bootstrap.ts").then((module) => module.installSurfaceMeasurement(viewer));
 }

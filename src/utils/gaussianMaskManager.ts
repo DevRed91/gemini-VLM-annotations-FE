@@ -311,6 +311,17 @@ export class GaussianMaskManager {
     return this.disposed;
   }
 
+  ownsModifier(modifier: GsplatModifier): boolean {
+    return modifier === this.modifier;
+  }
+
+  hasTransformedMembers(): boolean {
+    for (const label of this.memberships.keys()) {
+      if (this.getLabelTransform(label).elements.some((value, i) => value !== (i % 5 === 0 ? 1 : 0))) return true;
+    }
+    return false;
+  }
+
   getSelectedIds(label: number): Uint32Array {
     validateLabel(label);
     return this.memberships.get(label)?.indices.slice() ?? new Uint32Array(0);

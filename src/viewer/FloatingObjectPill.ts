@@ -22,6 +22,7 @@ export interface FloatingObjectPillCallbacks {
   onAddBrush?: () => void;
   /** Opens opt-in Gaussian diagnostics. Omit outside development builds. */
   onDiagnostics?: () => void;
+  onVisualQa?: () => void;
 }
 
 const ICONS = {
@@ -62,6 +63,7 @@ export class FloatingObjectPill {
   private readonly addBrushBtn: HTMLButtonElement;
   private readonly infoBtn: HTMLButtonElement;
   private readonly visibilityBtn: HTMLButtonElement;
+  private readonly qaBtn: HTMLButtonElement;
   private readonly diagnosticsBtn: HTMLButtonElement;
   private readonly closeBtn: HTMLButtonElement;
   private readonly callbacks: FloatingObjectPillCallbacks;
@@ -119,6 +121,8 @@ export class FloatingObjectPill {
     this.infoBtn = makeButton("info", "Details (I)", "Object details", ICONS.info);
     this.visibilityBtn = makeButton("visibility", "Hide highlight", "Hide highlight", ICONS.visible);
     this.visibilityBtn.hidden = !callbacks.onToggleHighlight;
+    this.qaBtn = makeButton("visual-qa", "Visual QA", "Visual QA", ICONS.diagnostics);
+    this.qaBtn.hidden = !callbacks.onVisualQa;
     this.diagnosticsBtn = makeButton("diagnostics", "Gaussian diagnostics", "Gaussian diagnostics", ICONS.diagnostics);
     this.diagnosticsBtn.hidden = !callbacks.onDiagnostics;
     this.closeBtn = makeButton("close", "Close (Esc)", "Close object controls", ICONS.close);
@@ -126,7 +130,7 @@ export class FloatingObjectPill {
     const divider = document.createElement("div");
     divider.className = "spatial-pill-divider";
     divider.setAttribute("aria-hidden", "true");
-    bar.append(this.moveBtn, this.rotateBtn, this.resetBtn, this.editBtn, this.brushBtn, this.addBrushBtn, this.visibilityBtn, this.infoBtn, this.diagnosticsBtn, divider, this.closeBtn);
+    bar.append(this.moveBtn, this.rotateBtn, this.resetBtn, this.editBtn, this.brushBtn, this.addBrushBtn, this.visibilityBtn, this.infoBtn, this.qaBtn, this.diagnosticsBtn, divider, this.closeBtn);
 
     const stem = document.createElement("div");
     stem.className = "spatial-pill-stem";
@@ -215,6 +219,7 @@ export class FloatingObjectPill {
       this.highlightVisible = this.callbacks.onToggleHighlight();
       this.syncUI();
     });
+    this.qaBtn.addEventListener("click", () => this.callbacks.onVisualQa?.());
     this.diagnosticsBtn.addEventListener("click", () => this.callbacks.onDiagnostics?.());
     this.closeBtn.addEventListener("click", () => this.callbacks.onClose());
     window.addEventListener("keydown", this.handleKeyDown);

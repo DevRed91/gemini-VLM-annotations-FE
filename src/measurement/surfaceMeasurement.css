@@ -1,0 +1,69 @@
+.surface-measurement {
+  position: fixed;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 60;
+  max-width: min(400px, 92vw);
+  padding: 8px;
+  border: 1px solid #4b6b75;
+  border-radius: 8px;
+  background: #101c25;
+  color: #e5fbff;
+  font: 14px/1.4 system-ui, sans-serif;
+}
+
+.surface-measurement button {
+  border: 1px solid #51757f;
+  border-radius: 5px;
+  padding: 5px 9px;
+  background: #1b3944;
+  color: inherit;
+  cursor: pointer;
+}
+
+.surface-measurement button + button {
+  margin-left: 6px;
+}
+
+.surface-measurement-reference:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.surface-measurement-reference button + button {
+  margin-left: 0;
+}
+
+.surface-measurement-reference input {
+  width: 5em;
+}
+
+.surface-measurement output:not([hidden]) {
+  display: block;
+  padding: 5px 2px 0;
+  white-space: pre-line;
+}
+
+.surface-measurement-dot {
+  position: fixed;
+  z-index: 59;
+  width: 20px;
+  height: 20px;
+  transform: translate(-50%, -50%);
+  border: 1px solid #6ff4ff;
+  border-radius: 50%;
+  background: #101c25;
+  color: #e5fbff;
+  font: 12px/18px system-ui, sans-serif;
+  text-align: center;
+  pointer-events: none;
+}
+
+.surface-measurement-dot.is-anchored {
+  background: #6ff4ff;
+  color: #101c25;
+}

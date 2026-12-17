@@ -138,6 +138,10 @@ export class HoverTint {
     this.splat.updateGenerator();
   }
 
+  ownsModifier(modifier: GsplatModifier): boolean {
+    return modifier === this.modifier;
+  }
+
   setColor(r: number, g: number, b: number): void {
     this.assertActive();
     this.color.value.set(r, g, b);

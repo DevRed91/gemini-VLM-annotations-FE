@@ -215,7 +215,14 @@ export function fitOBB(
 
   const { values, vectors } = jacobiEigen(cov);
   const [e0, e1, e2] = values;
-  if (!(e0 > 1e-10) || !Number.isFinite(e0) || e1 < e0 * 1e-6) {
+  // e1 ≈ e0 means the top two PCA axes are nearly degenerate (plates, balls):
+  // the in-plane orientation is arbitrary, so fall back to a stable AABB.
+  if (
+    !(e0 > 1e-10) ||
+    !Number.isFinite(e0) ||
+    e1 < e0 * 1e-6 ||
+    e1 > e0 * 0.95
+  ) {
     return aabbFallback(points, margin);
   }
 
@@ -238,9 +245,10 @@ export function fitOBB(
   const min = new THREE.Vector3(Infinity, Infinity, Infinity);
   const max = new THREE.Vector3(-Infinity, -Infinity, -Infinity);
   const d = new THREE.Vector3();
+  const local = new THREE.Vector3();
   for (const p of points) {
     d.subVectors(p, mean);
-    const local = new THREE.Vector3(d.dot(ax), d.dot(ay), d.dot(az));
+    local.set(d.dot(ax), d.dot(ay), d.dot(az));
     min.min(local);
     max.max(local);
   }

@@ -97,4 +97,30 @@ describe("OBB fitting", () => {
     assert.ok(Math.abs(local.x) < 1e-8 && Math.abs(local.z) < 1e-8);
     assert.ok(Math.abs(local.y - upright.obb.size.y / 2) < 1e-8);
   });
+
+  test("planar clouds axis-align instead of trusting unstable PCA axes", () => {
+    const disc: THREE.Vector3[] = [];
+    for (let index = 0; index < 200; index++) {
+      const angle = (index / 200) * Math.PI * 2;
+      disc.push(new THREE.Vector3(Math.cos(angle), 0, Math.sin(angle)));
+    }
+    const discFit = fitOBB(disc);
+    assert.ok(discFit);
+    assert.equal(discFit.method, "aabb-fallback");
+    const q = discFit.obb.quaternion;
+    assert.ok(
+      Math.abs(q.w - 1) < 1e-12 &&
+        Math.abs(q.x) < 1e-12 &&
+        Math.abs(q.y) < 1e-12 &&
+        Math.abs(q.z) < 1e-12,
+    );
+
+    const slab: THREE.Vector3[] = [];
+    for (let x = -2; x <= 2.001; x += 0.25) for (let z = -0.5; z <= 0.501; z += 0.125) {
+      slab.push(new THREE.Vector3(x, 0, z));
+    }
+    const slabFit = fitOBB(slab);
+    assert.ok(slabFit);
+    assert.equal(slabFit.method, "pca");
+  });
 });
