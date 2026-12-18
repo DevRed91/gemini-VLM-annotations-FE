@@ -26,6 +26,7 @@ import {
   transformObb,
 } from "./utils/obbFit";
 import { SpatialObjectRegistry } from "./utils/spatialObjectRegistry";
+import { carrySupportedDelta, relativeWorldDelta, supportedDescendantIds } from "./utils/supportGraph";
 import { searchObjects } from "./spatial/ObjectMatcher";
 import type { SearchOptions, SearchQuery } from "./spatial/types";
 import {
@@ -220,6 +221,11 @@ interface ViewerAnnotation {
   cardElement?: HTMLElement;
   dimensionsElement?: HTMLElement;
   worldGeneration: number;
+}
+
+interface SupportedTransformMember {
+  annotation: ViewerAnnotation;
+  startDelta: THREE.Matrix4;
 }
 
 export class SplatViewer {
@@ -502,7 +508,9 @@ export class SplatViewer {
     this.chatController = new ChatController(
       () => this.spatialRegistry?.list() ?? null,
       (state) => panel.render(state),
-      searchObjects,
+      (inventory, query) => searchObjects(inventory, query, {
+        relations: query.relation ? this.spatialRegistry?.listRelations() : undefined,
+      }),
       () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
       {
         setChatSelection: (annotationIds) => this.setChatSelection(annotationIds),
@@ -1885,34 +1893,50 @@ export class SplatViewer {
 
     const pointerWasEnabled = this.controls.pointerControls.enable;
     const movementWasEnabled = this.controls.fpsMovement.enable;
+    let drag: {
+      parentStart: THREE.Matrix4;
+      members: SupportedTransformMember[];
+      moved: Set<ViewerAnnotation>;
+    } | undefined;
+    const beginTransform = () => {
+      drag = {
+        parentStart: this.annotationWorldDelta(initialObb, annotation.currentObb!),
+        members: this.snapshotSupportedTransforms(annotation),
+        moved: new Set(),
+      };
+    };
     const updateTransform = () => {
-      if (this.currentSplat !== splat || annotation.worldGeneration !== this.worldGeneration) return;
+      if (!drag || this.currentSplat !== splat || annotation.worldGeneration !== this.worldGeneration) return;
       pivot.updateWorldMatrix(true, false);
       const worldDelta = pivot.matrixWorld.clone().multiply(annotation.initialPivotMatrixInverse!);
       splat.updateWorldMatrix(true, false);
-      const localDelta = splat.matrixWorld.clone().invert().multiply(worldDelta).multiply(splat.matrixWorld);
-      owner.setTransform(objectId, localDelta);
-      this.syncAnnotationObb(annotation, transformObb(initialObb, worldDelta), splat);
-      const identity = new THREE.Matrix4().elements;
-      annotation.transformDirty = !worldDelta.elements.every(
-        (value, index) => Math.abs(value - identity[index]) < 1e-6,
-      );
-      annotation.pill?.setDirty(annotation.transformDirty);
+      const worldToSplat = splat.matrixWorld.clone().invert();
+      if (!this.applyAnnotationWorldDelta(annotation, worldDelta, splat, worldToSplat)) return;
+      drag.moved.add(annotation);
+      const motion = relativeWorldDelta(drag.parentStart, worldDelta);
+      this.applySupportedMotion(drag.members, motion, splat, worldToSplat, drag.moved);
     };
-    const commitTransform = () => this.updateSpatialObjectForAnnotation(annotation);
+    const commitTransform = () => {
+      const moved = drag?.moved;
+      drag = undefined;
+      if (moved?.size && this.currentSplat === splat && annotation.worldGeneration === this.worldGeneration) {
+        this.updateSpatialObjectsForAnnotations(moved);
+      }
+    };
     const onDraggingChanged = (event: { value: unknown }) => {
       const dragging = Boolean(event.value);
       this.controls.pointerControls.enable = dragging ? false : pointerWasEnabled;
       this.controls.fpsMovement.enable = dragging ? false : movementWasEnabled;
     };
-    const onChange = () => updateTransform();
-    const onMouseUp = () => commitTransform();
-    controls.addEventListener("change", onChange);
-    controls.addEventListener("mouseUp", onMouseUp);
+    controls.addEventListener("mouseDown", beginTransform);
+    controls.addEventListener("objectChange", updateTransform);
+    controls.addEventListener("mouseUp", commitTransform);
     controls.addEventListener("dragging-changed", onDraggingChanged);
     const cleanup = () => {
-      controls.removeEventListener("change", onChange);
-      controls.removeEventListener("mouseUp", onMouseUp);
+      commitTransform();
+      controls.removeEventListener("mouseDown", beginTransform);
+      controls.removeEventListener("objectChange", updateTransform);
+      controls.removeEventListener("mouseUp", commitTransform);
       controls.removeEventListener("dragging-changed", onDraggingChanged);
       this.controls.pointerControls.enable = pointerWasEnabled;
       this.controls.fpsMovement.enable = movementWasEnabled;
@@ -1960,13 +1984,76 @@ export class SplatViewer {
     const isSelected = this.selectedTransformAnnotation === annotation;
     const wasMode = annotation.transformMode;
     this.stopAnnotationTransform(annotation);
-    annotation.selectionOwner.resetTransform(annotation.transformObjectId);
     const splat = this.currentSplat;
+    const resetMotion = annotation.currentObb
+      ? this.annotationWorldDelta(annotation.currentObb, annotation.initialObb)
+      : new THREE.Matrix4();
+    const moved = new Set([annotation]);
+    if (splat && annotation.transformDirty) {
+      const members = this.snapshotSupportedTransforms(annotation);
+      splat.updateWorldMatrix(true, false);
+      this.applySupportedMotion(members, resetMotion, splat, splat.matrixWorld.clone().invert(), moved);
+    }
+    annotation.selectionOwner.resetTransform(annotation.transformObjectId);
     if (splat) this.syncAnnotationObb(annotation, annotation.initialObb, splat);
     annotation.transformDirty = false;
     annotation.pill?.setDirty(false);
-    this.updateSpatialObjectForAnnotation(annotation);
+    this.updateSpatialObjectsForAnnotations(moved);
     if (isSelected && wasMode !== null) this.setAnnotationTransformMode(annotation, wasMode ?? "translate");
+  }
+
+  private annotationWorldDelta(initial: OBB, current: OBB): THREE.Matrix4 {
+    return relativeWorldDelta(initial.getWorldMatrix(), current.getWorldMatrix());
+  }
+
+  private snapshotSupportedTransforms(root: ViewerAnnotation): SupportedTransformMember[] {
+    const edges = this.spatialRegistry?.listRelations();
+    if (!edges?.length) return [];
+    const candidates = new Map<string, ViewerAnnotation>();
+    for (const annotation of this.annotations) {
+      const { initialObb, currentObb, selectionOwner, transformObjectId, liftedIndices } = annotation;
+      if (initialObb && currentObb && selectionOwner && transformObjectId && liftedIndices?.length &&
+          selectionOwner.getTransform(transformObjectId)) {
+        candidates.set(annotation.apartmentId, annotation);
+      }
+    }
+    return supportedDescendantIds(edges, root.apartmentId, (id) => candidates.has(id)).map((id) => {
+      const annotation = candidates.get(id)!;
+      return { annotation, startDelta: this.annotationWorldDelta(annotation.initialObb!, annotation.currentObb!) };
+    });
+  }
+
+  private applySupportedMotion(
+    members: readonly SupportedTransformMember[],
+    motion: THREE.Matrix4,
+    splat: SplatMesh,
+    worldToSplat: THREE.Matrix4,
+    moved: Set<ViewerAnnotation>,
+  ): void {
+    for (const { annotation, startDelta } of members) {
+      if (!this.spatialRegistry?.has(annotation.apartmentId)) continue;
+      const delta = carrySupportedDelta(motion, startDelta);
+      if (this.applyAnnotationWorldDelta(annotation, delta, splat, worldToSplat)) moved.add(annotation);
+    }
+  }
+
+  private applyAnnotationWorldDelta(
+    annotation: ViewerAnnotation,
+    worldDelta: THREE.Matrix4,
+    splat: SplatMesh,
+    worldToSplat: THREE.Matrix4,
+  ): boolean {
+    const { selectionOwner, transformObjectId, initialObb } = annotation;
+    if (!selectionOwner || !transformObjectId || !initialObb) return false;
+    const localDelta = worldToSplat.clone().multiply(worldDelta).multiply(splat.matrixWorld);
+    if (!selectionOwner.setTransform(transformObjectId, localDelta)) return false;
+    this.syncAnnotationObb(annotation, transformObb(initialObb, worldDelta), splat);
+    const identity = new THREE.Matrix4().elements;
+    annotation.transformDirty = !worldDelta.elements.every(
+      (value, index) => Math.abs(value - identity[index]) < 1e-6,
+    );
+    annotation.pill?.setDirty(annotation.transformDirty);
+    return true;
   }
 
   private syncAnnotationObb(annotation: ViewerAnnotation, obb: OBB, splat: SplatMesh): void {
@@ -1987,13 +2074,23 @@ export class SplatViewer {
   }
 
   private updateSpatialObjectForAnnotation(annotation: ViewerAnnotation): void {
-    if (!annotation.worldObb || !this.spatialRegistry?.has(annotation.apartmentId)) return;
-    try {
-      this.spatialRegistry.update(annotation.apartmentId, { worldObb: annotation.worldObb });
-      this.chatController?.inventoryChanged();
-    } catch (error) {
-      console.error(`[registry] Failed to update ${annotation.apartmentId}:`, error);
+    this.updateSpatialObjectsForAnnotations([annotation]);
+  }
+
+  private updateSpatialObjectsForAnnotations(annotations: Iterable<ViewerAnnotation>): void {
+    const registry = this.spatialRegistry;
+    if (!registry) return;
+    let changed = false;
+    for (const annotation of annotations) {
+      if (!annotation.worldObb || !registry.has(annotation.apartmentId)) continue;
+      try {
+        registry.update(annotation.apartmentId, { worldObb: annotation.worldObb });
+        changed = true;
+      } catch (error) {
+        console.error(`[registry] Failed to update ${annotation.apartmentId}:`, error);
+      }
     }
+    if (changed) this.chatController?.inventoryChanged();
   }
 
   /**
@@ -2549,7 +2646,10 @@ if (import.meta.env.DEV) {
     search(query: SearchQuery, options?: SearchOptions) {
       const registry: SpatialObjectRegistry | null = (viewer as any).spatialRegistry;
       if (!registry) return null;
-      return searchObjects(registry.list(), query, options);
+      return searchObjects(registry.list(), query, {
+        ...options,
+        relations: query.relation ? registry.listRelations() : undefined,
+      });
     },
     get shaderErrors() { return [...(viewer as any).shaderErrors]; },
     glError() { return (viewer as any).renderer.getContext().getError(); },

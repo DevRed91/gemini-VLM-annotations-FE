@@ -10,13 +10,21 @@
 
 export type SearchQuantifier = "all" | "one";
 
-export interface SearchQuery {
+export interface SearchCriteria {
   /** Label to match after normalization (case/whitespace/punctuation) and synonym folding. */
   readonly label?: string;
   /** Exact-attribute requirements, AND-combined. Keys and values are normalized strings. */
   readonly attributes?: Record<string, string>;
+}
+
+export interface SearchQuery extends SearchCriteria {
   /** `all` (default) returns every match; `one` reports ambiguity on 2+ matches. */
   readonly quantifier?: SearchQuantifier;
+  /** Filter the matches by a directed relation to an anchor. Adjacency is symmetric. */
+  readonly relation?: {
+    readonly type: import("../utils/supportGraph.ts").SpatialRelationType;
+    readonly target: { readonly objectId: string } | SearchCriteria;
+  };
 }
 
 export interface SearchResult {
@@ -36,6 +44,7 @@ export interface SearchOptions {
    * Spread `DEFAULT_SYNONYMS` (`synonyms.ts`) when extending it.
    */
   readonly synonyms?: Readonly<Record<string, string>>;
+  readonly relations?: readonly Readonly<import("../utils/supportGraph.ts").SpatialEdge>[];
 }
 
 /**
@@ -53,13 +62,9 @@ export interface SearchableObject {
 }
 
 /**
- * Geometry-qualification contract (the Phase 0 attribute `obb`): "cluster"
- * annotations carry a fitted world OBB registered as real geometry; "point"
- * annotations are pin-only fallbacks whose stored OBB is a zero-size point
- * that must never be read as object geometry. Phase 1 matching deliberately
- * does NOT use this distinction (labels and attributes only) — these helpers
- * are exported so future spatial search filters on the Phase 0 contract
- * instead of re-deriving it.
+ * "cluster" annotations carry a fitted world OBB. "point" annotations are
+ * pin-only fallbacks whose zero-size OBB is excluded from relation inference.
+ * Both kinds support semantic matching.
  */
 export const GEOMETRY_ATTRIBUTE_KEY = "obb";
 

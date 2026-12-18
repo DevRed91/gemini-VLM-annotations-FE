@@ -1,5 +1,6 @@
 import { cloneObb, OBB } from "./obb.ts";
 import { copyAnnotationMetadata, type AnnotationMetadata } from "../spatial/AnnotationMetadata.ts";
+import { inferSpatialEdges, type SpatialEdge } from "./supportGraph.ts";
 
 export type SpatialObjectId = string;
 export type SpatialObjectAttributeValue = string | number | boolean | null;
@@ -79,6 +80,7 @@ export class SpatialObjectRegistry {
   private readonly records = new Map<SpatialObjectId, StoredSpatialObject>();
   private readonly usedIds = new Set<SpatialObjectId>();
   private nextGeneratedId = 1;
+  private relations: readonly Readonly<SpatialEdge>[] | undefined;
 
   get size(): number {
     return this.records.size;
@@ -94,6 +96,7 @@ export class SpatialObjectRegistry {
 
     this.usedIds.add(objectId);
     this.records.set(objectId, { semanticLabel, metadata, attributes, worldObb });
+    this.relations = undefined;
     return this.snapshot(objectId, this.records.get(objectId)!);
   }
 
@@ -131,6 +134,7 @@ export class SpatialObjectRegistry {
           : cloneObb(patch.worldObb, "worldObb"),
     };
     this.records.set(objectId, next);
+    if (patch.worldObb !== undefined || patch.attributes !== undefined) this.relations = undefined;
     return this.snapshot(objectId, next);
   }
 
@@ -149,13 +153,22 @@ export class SpatialObjectRegistry {
     );
   }
 
+  /** Geometry relations between the registry's current world-space bounds. */
+  listRelations(): readonly Readonly<SpatialEdge>[] {
+    this.relations ??= Object.freeze(inferSpatialEdges(this.list()).map((edge) => Object.freeze(edge)));
+    return this.relations;
+  }
+
   remove(objectId: SpatialObjectId): boolean {
-    return this.records.delete(objectId);
+    const removed = this.records.delete(objectId);
+    if (removed) this.relations = undefined;
+    return removed;
   }
 
   /** Clear current records without making old object IDs reusable. */
   clear(): void {
     this.records.clear();
+    this.relations = undefined;
   }
 
   private allocateId(requested: SpatialObjectId | undefined): SpatialObjectId {

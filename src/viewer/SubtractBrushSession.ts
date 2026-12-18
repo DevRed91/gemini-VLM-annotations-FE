@@ -3,7 +3,8 @@ import { pointSegmentDistanceSquared, projectBrushCenters, type BrushProjection 
 
 const STYLE = `
 .subtract-brush{position:fixed;z-index:10030;left:50%;bottom:22px;transform:translateX(-50%);width:min(640px,calc(100vw - 28px));box-sizing:border-box;padding:14px 16px;color:#f4f7fb;background:rgba(18,27,40,.97);border:1px solid rgba(255,255,255,.2);border-radius:14px;box-shadow:0 16px 48px #0008;font:13px/1.4 system-ui,sans-serif}
-.subtract-brush__title{font-size:15px;font-weight:700}.subtract-brush__hint{color:#c1ccda;margin:3px 0 10px}.subtract-brush__row{display:flex;align-items:center;gap:9px;flex-wrap:wrap}.subtract-brush__row+ .subtract-brush__row{margin-top:9px}.subtract-brush__radius{flex:1;min-width:130px}.subtract-brush__btn{font:inherit;font-weight:600;color:#f4f7fb;background:#2a3a52;border:1px solid #ffffff38;border-radius:8px;padding:6px 12px;cursor:pointer}.subtract-brush__btn:disabled{opacity:.45;cursor:not-allowed}.subtract-brush__btn--primary{background:#bd3650;border-color:#f0798c}.subtract-brush__stats{color:#e4eaf2}.subtract-brush__error{color:#ff9dab}.subtract-brush__cursor{position:fixed;z-index:10029;pointer-events:none;border:1.5px solid #fff;background:#ff405033;border-radius:50%;transform:translate(-50%,-50%);display:none;box-shadow:0 0 0 1px #0007}
+.subtract-brush__title{font-size:15px;font-weight:700}.subtract-brush__hint{color:#c1ccda;margin:3px 0 10px}.subtract-brush__row{display:flex;align-items:center;gap:9px;flex-wrap:wrap}.subtract-brush__row+ .subtract-brush__row{margin-top:9px}.subtract-brush__radius{flex:1;min-width:130px}.subtract-brush__btn{font:inherit;font-weight:600;color:#f4f7fb;background:#2a3a52;border:1px solid #ffffff38;border-radius:8px;padding:6px 12px;cursor:pointer}.subtract-brush__btn:disabled{opacity:.45;cursor:not-allowed}.subtract-brush__btn--primary{background:#bd3650;border-color:#f0798c}.subtract-brush__stats{color:#e4eaf2}.subtract-brush__error{color:#ff9dab}
+.subtract-brush__cursor{position:fixed;z-index:10029;pointer-events:none;box-sizing:border-box;border:1.5px solid #fff;background:#ff405033;border-radius:50%;transform:translate(-50%,-50%);display:none;box-shadow:0 0 0 1px #0007}
 `;
 
 export interface SubtractBrushApplyResult {
@@ -99,6 +100,7 @@ export class SubtractBrushSession {
   private margin = 0;
   private candidateState: CandidateState = "unscanned";
   private pointer: { id: number; x: number; y: number; viewport: string; camera: THREE.Matrix4; projection: THREE.Matrix4 } | null = null;
+  private cursorPositionKnown = false;
   private applying = false;
   private disposed = false;
 
@@ -132,14 +134,14 @@ export class SubtractBrushSession {
     this.radiusInput.max = "120";
     this.radiusInput.step = "1";
     this.radiusInput.value = String(this.radius);
-    this.radiusValue.textContent = `${this.radius}px`;
     this.radiusInput.setAttribute("aria-label", "Brush radius in CSS pixels");
-    this.radiusInput.addEventListener("input", () => {
+    const updateRadius = () => {
       this.radius = Number(this.radiusInput.value);
       this.radiusValue.textContent = `${this.radius}px`;
-      this.cursor.style.width = `${this.radius * 2}px`;
-      this.cursor.style.height = `${this.radius * 2}px`;
-    });
+      this.cursor.style.width = this.cursor.style.height = `${this.radius * 2}px`;
+    };
+    updateRadius();
+    this.radiusInput.addEventListener("input", updateRadius);
     const radiusRow = el("div", "subtract-brush__row");
     radiusRow.append(el("label", undefined, "Radius"), this.radiusInput, this.radiusValue);
     const marginRow = el("div", "subtract-brush__row");
@@ -178,7 +180,8 @@ export class SubtractBrushSession {
     this.projection = this.project();
     this.captureViewState();
     options.setControlsLocked(true);
-    options.domElement.style.cursor = "none";
+    options.domElement.addEventListener("pointerenter", this.onPointerMove);
+    options.domElement.addEventListener("pointerleave", this.onPointerLeave);
     options.domElement.addEventListener("pointerdown", this.onPointerDown, true);
     window.addEventListener("pointermove", this.onPointerMove);
     window.addEventListener("pointerup", this.onPointerUp);
@@ -241,6 +244,8 @@ export class SubtractBrushSession {
     this.disposed = true;
     this.abortStroke();
     const { domElement } = this.options;
+    domElement.removeEventListener("pointerenter", this.onPointerMove);
+    domElement.removeEventListener("pointerleave", this.onPointerLeave);
     domElement.removeEventListener("pointerdown", this.onPointerDown, true);
     window.removeEventListener("pointermove", this.onPointerMove);
     window.removeEventListener("pointerup", this.onPointerUp);
@@ -358,16 +363,41 @@ export class SubtractBrushSession {
       this.stats.textContent = hasCandidateCount
         ? `${this.ids.length} candidate${this.ids.length === 1 ? "" : "s"} · ${this.pending.size} pending addition${this.pending.size === 1 ? "" : "s"} · ${this.expected.length + this.pending.size} resulting members`
         : `${this.expected.length} committed members`;
-      this.options.domElement.style.cursor = scanning || this.ids.length === 0 ? this.previousCursor : "none";
     } else {
       this.stats.textContent = `${this.pending.size} pending removal${this.pending.size === 1 ? "" : "s"} · ${this.expected.length - this.pending.size} resulting members · ${this.ids.length - this.pending.size} effective`;
     }
     this.group.visible = this.pending.size > 0;
+    this.refreshCursor();
   }
 
+  private get canPaint(): boolean {
+    return !this.applying && (this.mode === "subtract" || (this.candidateState !== "scanning" && this.ids.length > 0));
+  }
+
+  private refreshCursor(): void {
+    const visible = this.cursorPositionKnown && this.canPaint;
+    this.cursor.style.display = visible ? "block" : "none";
+    this.options.domElement.style.cursor = visible ? "none" : this.previousCursor;
+  }
+
+  private moveCursor(event: PointerEvent): void {
+    this.cursorPositionKnown = true;
+    this.cursor.style.left = `${event.clientX}px`;
+    this.cursor.style.top = `${event.clientY}px`;
+    this.refreshCursor();
+  }
+
+  private hideCursor(): void {
+    this.cursorPositionKnown = false;
+    this.refreshCursor();
+  }
+
+  private onPointerLeave = (): void => {
+    if (!this.pointer) this.hideCursor();
+  };
+
   private onPointerDown = (event: PointerEvent): void => {
-    if (this.disposed || this.applying || event.button !== 0) return;
-    if (this.mode === "add" && (this.candidateState === "scanning" || this.ids.length === 0)) return;
+    if (this.disposed || this.pointer || !this.canPaint || event.button !== 0) return;
     if (!this.validateCommit()) {
       this.message.textContent = "The selection changed. Reopen the brush to continue.";
       this.message.classList.add("subtract-brush__error");
@@ -386,11 +416,7 @@ export class SubtractBrushSession {
     this.activeStroke = stroke;
     this.strokes.push(stroke);
     this.options.domElement.setPointerCapture?.(event.pointerId);
-    this.cursor.style.display = "block";
-    this.cursor.style.left = `${event.clientX}px`;
-    this.cursor.style.top = `${event.clientY}px`;
-    this.cursor.style.width = `${this.radius * 2}px`;
-    this.cursor.style.height = `${this.radius * 2}px`;
+    this.moveCursor(event);
     this.mark(event.clientX, event.clientY, event.clientX, event.clientY);
   };
 
@@ -398,15 +424,18 @@ export class SubtractBrushSession {
 
   private onPointerMove = (event: PointerEvent): void => {
     if (this.disposed) return;
-    this.cursor.style.left = `${event.clientX}px`;
-    this.cursor.style.top = `${event.clientY}px`;
-    if (!this.pointer || event.pointerId !== this.pointer.id) return;
+    if (!this.pointer) {
+      if (event.pointerType !== "touch" && event.target === this.options.domElement) this.moveCursor(event);
+      return;
+    }
+    if (event.pointerId !== this.pointer.id) return;
     if (this.viewSignature() !== this.pointer.viewport || !matrixEquals(this.pointer.camera, this.options.camera.matrixWorld) ||
       !matrixEquals(this.pointer.projection, this.options.camera.projectionMatrix)) {
       this.abortStroke();
       this.reproject();
       return;
     }
+    this.moveCursor(event);
     event.preventDefault();
     event.stopImmediatePropagation();
     this.mark(this.pointer.x, this.pointer.y, event.clientX, event.clientY);
@@ -441,6 +470,12 @@ export class SubtractBrushSession {
     event.preventDefault();
     event.stopImmediatePropagation();
     this.finishStroke();
+    // Pointer capture keeps the event target on the canvas even after dragging onto UI.
+    if (event.pointerType !== "touch" && document.elementFromPoint(event.clientX, event.clientY) === this.options.domElement) {
+      this.moveCursor(event);
+    } else {
+      this.hideCursor();
+    }
   };
 
   private onPointerCancel = (event: PointerEvent): void => {
@@ -451,7 +486,10 @@ export class SubtractBrushSession {
     if (this.pointer && event.pointerId === this.pointer.id) this.abortStroke();
   };
 
-  private onBlur = (): void => this.abortStroke();
+  private onBlur = (): void => {
+    this.abortStroke();
+    this.hideCursor();
+  };
 
   private finishStroke(): void {
     if (this.activeStroke?.ids.length === 0) {
@@ -460,7 +498,6 @@ export class SubtractBrushSession {
     }
     this.pointer = null;
     this.activeStroke = null;
-    this.cursor.style.display = "none";
     this.captureViewState();
   }
 
@@ -470,7 +507,7 @@ export class SubtractBrushSession {
     const pointerId = this.pointer.id;
     this.pointer = null;
     this.activeStroke = null;
-    this.cursor.style.display = "none";
+    this.hideCursor();
     if (stroke) {
       for (const id of stroke.ids) this.pending.delete(id);
       const index = this.strokes.indexOf(stroke);

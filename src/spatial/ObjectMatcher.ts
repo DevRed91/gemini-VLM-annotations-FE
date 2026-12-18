@@ -13,9 +13,7 @@
  *   semantic search, and no Gemini/API calls.
  * - Read-only: the matcher never mutates the inventory, the registry, or any
  *   viewer state, and has no runtime imports (no Three.js, Spark, DOM).
- * - Geometry-blind: `worldObb` is never read and `attributes.obb` never
- *   filters results; cluster-fitted and pin-only annotations are equally
- *   searchable by label (see `types.ts` for the geometry-qualification seam).
+ * - Relation queries consume precomputed edges. Semantic queries ignore geometry.
  * - No deduplication: annotations of the same apparent physical object stay
  *   separate results, in inventory (registration) order.
  */
@@ -77,7 +75,7 @@ function describeQuery(parsed: ParsedQuery): string {
 }
 
 /** Validates the query and builds the normalized matching criteria up front. */
-function parseQuery(query: SearchQuery): ParsedQuery {
+function parseQuery(query: SearchQuery, allowEmpty = false): ParsedQuery {
   if (!query || typeof query !== "object" || Array.isArray(query)) {
     throw new TypeError("SearchQuery must be an object");
   }
@@ -132,7 +130,7 @@ function parseQuery(query: SearchQuery): ParsedQuery {
     criteria.push([key, value]);
   }
 
-  if (normalizedLabel === "" && criteria.length === 0) {
+  if (normalizedLabel === "" && criteria.length === 0 && !allowEmpty) {
     throw new TypeError(
       "SearchQuery must specify a label or at least one attribute; an empty query is never interpreted as a match-everything search",
     );
@@ -226,36 +224,12 @@ function labelMatches(registered: string, wanted: string): boolean {
     registered.includes(` ${wanted} `);
 }
 
-/**
- * Runs one Phase 1 search over an annotation inventory.
- *
- * Behavior (all deterministic):
- * - Ordering: results preserve the inventory's own order (registry insertion
- *   order, i.e. annotation-creation order); no sorting, no deduplication.
- * - Quantifier `all`: matched for 1+ matches (all returned), no-match at 0.
- * - Quantifier `one`: matched for exactly 1, and for 2+ the status is
- *   `ambiguous` with every candidate returned — never a silent first pick.
- * - Labels match exactly or when the complete query phrase occurs within the
- *   registered label; partial-word matches are deliberately excluded.
- * - Invalid queries (wrong shape, no criteria, bad quantifier, bad
- *   attributes, bad synonyms option) throw `TypeError` instead of silently
- *   matching everything, mirroring `SpatialObjectRegistry`'s validation.
- * - Malformed inventory entries (missing label/attributes) never throw:
- *   a non-string label simply cannot match, missing attributes cannot
- *   satisfy attribute criteria, and entries without a usable non-empty
- *   string `objectId` are skipped because they cannot be reported.
- */
-export function searchObjects(
-  inventory: ReadonlyArray<SearchableObject>,
-  query: SearchQuery,
-  options?: SearchOptions,
-): SearchResult {
-  if (!Array.isArray(inventory)) {
-    throw new TypeError("inventory must be an array of searchable objects");
-  }
-  const lookup = buildSynonymLookup(options);
-  const parsed = parseQuery(query);
-
+function matchIds(
+  inventory: readonly SearchableObject[],
+  parsed: ParsedQuery,
+  lookup: ReadonlyMap<string, string>,
+  allowedIds?: ReadonlySet<string>,
+): string[] {
   const wantedLabel = parsed.label === null
     ? null
     : foldSynonyms(singularizePhrase(parsed.label), lookup);
@@ -264,6 +238,7 @@ export function searchObjects(
   for (const object of inventory) {
     if (!object || typeof object !== "object") continue;
     if (typeof object.objectId !== "string" || object.objectId.trim() === "") continue;
+    if (allowedIds && !allowedIds.has(object.objectId)) continue;
 
     const attributes = effectiveAttributes(object);
 
@@ -287,13 +262,63 @@ export function searchObjects(
     }
     if (qualifies) matches.push(object.objectId);
   }
+  return matches;
+}
+
+function relatedIds(
+  inventory: readonly SearchableObject[],
+  relation: NonNullable<SearchQuery["relation"]>,
+  lookup: ReadonlyMap<string, string>,
+  edges: NonNullable<SearchOptions["relations"]>,
+): Set<string> {
+  if (!relation || !["supported_by", "tucked_under", "adjacent_to", "mounted_on"].includes(relation.type) ||
+      !relation.target || typeof relation.target !== "object") {
+    throw new TypeError("SearchQuery.relation must specify a relation type and target");
+  }
+  const { target } = relation;
+  let anchors: Set<string>;
+  if ("objectId" in target) {
+    if (typeof target.objectId !== "string" || !target.objectId.trim()) {
+      throw new TypeError("SearchQuery.relation.target.objectId must be a non-empty string");
+    }
+    anchors = new Set(inventory.some((object) => object?.objectId === target.objectId) ? [target.objectId] : []);
+  } else {
+    anchors = new Set(matchIds(inventory, parseQuery(target), lookup));
+  }
+  const ids = new Set<string>();
+  for (const edge of edges) {
+    if (edge.relation !== relation.type) continue;
+    if (anchors.has(edge.targetId)) ids.add(edge.sourceId);
+    if (edge.relation === "adjacent_to" && anchors.has(edge.sourceId)) ids.add(edge.targetId);
+  }
+  return ids;
+}
+
+/**
+ * Match semantic criteria and an optional relation in inventory order.
+ * A query for one object reports ambiguity when multiple candidates qualify.
+ */
+export function searchObjects(
+  inventory: ReadonlyArray<SearchableObject>,
+  query: SearchQuery,
+  options?: SearchOptions,
+): SearchResult {
+  if (!Array.isArray(inventory)) {
+    throw new TypeError("inventory must be an array of searchable objects");
+  }
+  const lookup = buildSynonymLookup(options);
+  const parsed = parseQuery(query, query?.relation !== undefined);
+  const allowedIds = query.relation === undefined
+    ? undefined
+    : relatedIds(inventory, query.relation, lookup, options?.relations ?? []);
+  const matches = matchIds(inventory, parsed, lookup, allowedIds);
 
   if (matches.length === 0) {
     return Object.freeze({
       annotationIds: Object.freeze([] as string[]),
       matchCount: 0,
       status: "no-match",
-      reason: `no annotation matches ${describeQuery(parsed)}`,
+      reason: `no annotation matches ${describeQuery(parsed)}${query.relation ? " with the requested spatial relation" : ""}`,
     });
   }
 

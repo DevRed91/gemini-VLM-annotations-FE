@@ -21,6 +21,16 @@ const ATTRIBUTE_WORDS: Readonly<Record<string, readonly [string, string]>> = {
 
 const COMMAND_PREFIXES = ["look for ", "search for ", "where is ", "find ", "search ", "show ", "locate "];
 const NON_TARGET_WORDS = new Set(["in", "scene"]);
+const RELATION_PHRASES = {
+  "supported by": "supported_by",
+  "on top of": "supported_by",
+  "tucked under": "tucked_under",
+  under: "tucked_under",
+  "adjacent to": "adjacent_to",
+  "next to": "adjacent_to",
+  "mounted on": "mounted_on",
+} as const;
+const RELATION_PATTERN = new RegExp(` (${Object.keys(RELATION_PHRASES).join("|")}) `);
 
 /**
  * Parses a deliberately small local-search vocabulary. Unknown words remain
@@ -48,8 +58,29 @@ export function parseLocalQuery(message: string): LocalQueryParseResult {
     .replace(/\s+in the scene$/, "")
     .replace(/\s+(?:annotated\s+)?(?:objects?|items?)$/, "");
 
+  const relation = RELATION_PATTERN.exec(normalized);
+  if (!relation) return parseObjectPhrase(normalized);
+
+  const source = parseObjectPhrase(normalized.slice(0, relation.index));
+  if (!source.ok) return parseObjectPhrase(normalized);
+  const anchor = parseObjectPhrase(normalized.slice(relation.index + relation[0].length));
+  if (!anchor.ok) return anchor;
+  const { label, attributes } = anchor.query;
+  return {
+    ok: true,
+    query: {
+      ...source.query,
+      relation: {
+        type: RELATION_PHRASES[relation[1] as keyof typeof RELATION_PHRASES],
+        target: { ...(label ? { label } : {}), ...(attributes ? { attributes } : {}) },
+      },
+    },
+  };
+}
+
+function parseObjectPhrase(phrase: string): LocalQueryParseResult {
   let quantifier: SearchQuery["quantifier"] = "all";
-  const words = normalized.split(" ").filter(Boolean);
+  const words = phrase.split(" ").filter(Boolean);
   if (["all", "every"].includes(words[0])) {
     quantifier = "all";
     words.shift();

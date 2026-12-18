@@ -1,0 +1,450 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gaussian Projection</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --paper: #f6f4ef;
+      --card: #fffcf6;
+      --ink: #1e2627;
+      --muted: #535e5b;
+      --line: #d9d9ce;
+      --dark: #182625;
+      --accent: #b23f25;
+      font: 16px/1.5 system-ui, sans-serif;
+      color: var(--ink);
+      background: var(--paper);
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { max-width: 1336px; margin: auto; padding: 42px clamp(16px, 4vw, 56px) 48px; }
+    header, .view-heading, .import-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    h1, h2, p { margin: 0; }
+    h1 { font-family: Georgia, serif; font-size: clamp(34px, 5vw, 58px); font-weight: 400; line-height: 1.05; letter-spacing: -.045em; }
+    h2 { font-size: 17px; line-height: 1.3; }
+    header p { margin-top: 10px; color: var(--muted); max-width: 65ch; }
+    button, textarea, input { font: inherit; }
+    button { border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--ink); padding: 8px 13px; cursor: pointer; }
+    button:hover { border-color: var(--muted); }
+    button.primary { background: var(--dark); border-color: var(--dark); color: white; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .shared, .import, .view { border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
+    .shared { margin: 26px 0 18px; padding: 16px; }
+    .shared-fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 10px; }
+    label { display: grid; gap: 5px; font-size: 13px; font-weight: 600; min-width: 0; }
+    input, textarea { color: var(--ink); background: #fff; border: 1px solid var(--line); border-radius: 5px; width: 100%; padding: 8px; font: 13px/1.5 ui-monospace, monospace; }
+    textarea { resize: vertical; display: block; }
+    .views { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; align-items: start; }
+    .view { min-width: 0; padding: 13px; }
+    .view-size, .metrics, output { font: 12px/1.5 ui-monospace, monospace; color: var(--muted); }
+    .plot { margin-top: 10px; position: relative; background: var(--dark); border-radius: 5px; aspect-ratio: 4/3; overflow: hidden; }
+    canvas { display: block; position: absolute; width: 100%; height: 100%; }
+    .metrics { min-height: 3em; margin: 9px 0; overflow-wrap: anywhere; }
+    .metrics span { display: block; }
+    .error { color: var(--accent); }
+    details > summary { cursor: pointer; font-size: 13px; font-weight: 650; }
+    .view details { padding-top: 9px; border-top: 1px solid var(--line); }
+    .matrix-fields { display: grid; gap: 9px; margin-top: 10px; }
+    .size-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .import { margin-top: 18px; padding: 13px 16px; }
+    .import p, .note { font-size: 13px; color: var(--muted); }
+    .import p, .import textarea, .import-actions { margin-top: 9px; }
+    .note { margin: 0 0 10px; }
+    .legend { margin-top: 13px; color: var(--muted); font-size: 13px; }
+    .legend strong { color: var(--ink); }
+    @media (max-width: 830px) { .views { grid-template-columns: 1fr; } .plot { max-height: 440px; } }
+    @media (max-width: 570px) { main { padding-top: 24px; } .shared-fields { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>Gaussian Projection</h1>
+      <p>Project a shared 3D Gaussian into three camera views. Start with the example or paste your Apartment capture matrices.</p>
+    </div>
+    <button id="load-example" type="button">Load example</button>
+  </header>
+
+  <section class="shared" aria-labelledby="gaussian-heading">
+    <h2 id="gaussian-heading">Shared Gaussian</h2>
+    <div class="shared-fields">
+      <label>Center · X Y Z <input id="center" spellcheck="false"></label>
+      <label>Standard deviations · X Y Z <input id="scales" spellcheck="false"></label>
+      <label>Rotation quaternion · X Y Z W <input id="quaternion" spellcheck="false"></label>
+    </div>
+    <output id="gaussian-error" class="error" aria-live="polite"></output>
+  </section>
+
+  <p class="note">Use column-major order for flat matrices copied from the viewer. Nested JSON arrays are read as four rows. Leave the model matrix empty for a world-space Gaussian.</p>
+  <section class="views" id="views" aria-label="Camera views"></section>
+  <p class="legend"><strong>Cross</strong> projected center &ensp; <strong>Solid ellipse</strong> one standard deviation &ensp; <strong>Dashed ellipse</strong> two standard deviations</p>
+
+  <details class="import">
+    <summary>Import Apartment captures from DevTools</summary>
+    <p>In the Apartment viewer, capture all three slots in development mode. Paste this command into that tab’s DevTools console, then paste the copied JSON below. The import includes the original JPEGs and leaves the shared Gaussian inputs available for editing.</p>
+    <textarea readonly aria-label="DevTools export command" rows="2" spellcheck="false">copy(JSON.stringify(window.__sl.viewer.boxEditCaptureSource()))</textarea>
+    <label style="margin-top: 9px">Capture JSON <textarea id="capture-json" rows="3" spellcheck="false" placeholder="Paste the copied JSON here"></textarea></label>
+    <div class="import-actions">
+      <button class="primary" id="import-captures" type="button">Import captures</button>
+      <output id="import-status" aria-live="polite"></output>
+    </div>
+  </details>
+</main>
+
+<template id="view-template">
+  <article class="view">
+    <div class="view-heading">
+      <h2></h2>
+      <span class="view-size"></span>
+    </div>
+    <div class="plot"><canvas role="img"></canvas></div>
+    <p class="metrics"></p>
+    <details>
+      <summary>Camera matrices and image size</summary>
+      <div class="matrix-fields">
+        <label>World to camera · V<textarea data-field="view" rows="3" spellcheck="false"></textarea></label>
+        <label>Projection · P<textarea data-field="projection" rows="3" spellcheck="false"></textarea></label>
+        <label>Local to world · M<textarea data-field="model" rows="2" spellcheck="false" placeholder="Identity if left empty"></textarea></label>
+        <div class="size-fields">
+          <label>Image width · px<input data-field="width" type="number" min="1" step="1"></label>
+          <label>Image height · px<input data-field="height" type="number" min="1" step="1"></label>
+        </div>
+        <button data-field="clear-image" type="button" hidden>Clear capture image</button>
+      </div>
+    </details>
+  </article>
+</template>
+
+<script>
+"use strict";
+
+const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+const byId = id => document.getElementById(id);
+const gaussianFields = ["center", "scales", "quaternion"].map(byId);
+const columnMajor = rows => [0, 1, 2, 3].flatMap(col => rows.map(row => row[col]));
+
+function vector(value, size, label) {
+  if (!Array.isArray(value) || value.length !== size || !value.every(Number.isFinite)) {
+    throw new Error(label + " needs " + size + " finite numbers.");
+  }
+  return value;
+}
+
+function readNumbers(text) {
+  const trimmed = text.trim();
+  if (trimmed.startsWith("[")) {
+    try { return JSON.parse(trimmed); }
+    catch { throw new Error("Check the brackets and commas in the numeric array."); }
+  }
+  const tokens = trimmed.split(/[\s,]+/).filter(Boolean);
+  return tokens.map(token => /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(token) ? Number(token) : NaN);
+}
+
+function matrix(value, label, affine = false) {
+  if (Array.isArray(value) && value.length === 4 && value.every(Array.isArray)) {
+    value = columnMajor(value.map(row => vector(row, 4, label + " row")));
+  }
+  const result = vector(value, 16, label);
+  if (affine && [result[3], result[7], result[11], result[15] - 1].some(n => Math.abs(n) > 1e-7)) {
+    throw new Error(label + " must have a last row of [0, 0, 0, 1]. Check the matrix order.");
+  }
+  return result;
+}
+
+function dimensions(width, height) {
+  if (![width, height].every(size => Number.isSafeInteger(size) && size > 0)) {
+    throw new Error("Enter a positive whole-number image width and height.");
+  }
+  return { width, height };
+}
+
+// Apply a column-major 4×4 matrix to a homogeneous column vector.
+function multiply(m, v) {
+  return [0, 1, 2, 3].map(row =>
+    v.reduce((sum, part, col) => sum + m[4 * col + row] * part, 0)
+  );
+}
+
+function readGaussian() {
+  const [center, scales, quaternion] = gaussianFields.map((input, index) =>
+    vector(readNumbers(input.value), [3, 3, 4][index], ["Center", "Standard deviations", "Quaternion"][index])
+  );
+  if (scales.some(scale => scale <= 0)) throw new Error("Standard deviations must be positive.");
+  const length = Math.hypot(...quaternion);
+  if (!Number.isFinite(length) || length === 0) throw new Error("Enter a finite, nonzero quaternion.");
+  const [x, y, z, w] = quaternion.map(value => value / length);
+  // The columns of the local rotation, scaled by the corresponding one-sigma radii.
+  const axes = [
+    [1 - 2 * (y*y + z*z), 2 * (x*y + z*w), 2 * (x*z - y*w)],
+    [2 * (x*y - z*w), 1 - 2 * (x*x + z*z), 2 * (y*z + x*w)],
+    [2 * (x*z + y*w), 2 * (y*z - x*w), 1 - 2 * (x*x + y*y)],
+  ].map((axis, i) => [...axis.map(component => component * scales[i]), 0]);
+  return { center: [...center, 1], axes };
+}
+
+function project(gaussian, { view, projection, model, width, height }) {
+  const toCamera = point => multiply(view, multiply(model, point));
+  const cameraCenter = toCamera(gaussian.center);
+  const [cx, cy, cz, cw] = multiply(projection, cameraCenter);
+  if (![cx, cy, cz, cw].every(Number.isFinite)) throw new Error("Projection is not finite.");
+  const depth = -cameraCenter[2];
+  if (cw <= 0 || depth <= 0) return { message: "Center behind the camera", depth };
+  const ndcX = cx / cw;
+  const ndcY = cy / cw;
+  const x = (1 + ndcX) * width / 2;
+  const y = (1 - ndcY) * height / 2;
+  if (cz < -cw || cz > cw) return { message: "Center outside the near/far planes", depth, x, y };
+
+  // Each axis is a direction (w = 0). Differentiate the perspective divide
+  // along it, then sum the outer products of the three resulting 2D axes.
+  const projectedAxes = gaussian.axes.map(axis => {
+    const [dx, dy, , dw] = multiply(projection, toCamera(axis));
+    return [(dx - ndcX * dw) / cw * width / 2, -(dy - ndcY * dw) / cw * height / 2];
+  });
+  let xx = 0, xy = 0, yy = 0;
+  for (const [dx, dy] of projectedAxes) {
+    xx += dx * dx;
+    xy += dx * dy;
+    yy += dy * dy;
+  }
+  const variance = (xx + yy) / 2 + Math.hypot((xx - yy) / 2, xy);
+  const major = Math.sqrt(variance);
+  // The pairwise 2D cross products give sqrt(det(covariance)) without subtracting
+  // nearly equal variances when the Gaussian projects to a very thin ellipse.
+  const area = Math.hypot(...projectedAxes.flatMap(([dx, dy], i) =>
+    projectedAxes.slice(i + 1).map(([ex, ey]) => dx * ey - dy * ex)
+  ));
+  const minor = major > 0 ? area / major : 0;
+  const angle = Math.atan2(2 * xy, xx - yy) / 2;
+  if (![x, y, major, minor, angle].every(Number.isFinite)) throw new Error("Ellipse is not finite.");
+  return { x, y, depth, major, minor, angle, outside: Math.abs(ndcX) > 1 || Math.abs(ndcY) > 1 };
+}
+
+function makeView(title) {
+  const node = byId("view-template").content.firstElementChild.cloneNode(true);
+  const field = name => node.querySelector('[data-field="' + name + '"]');
+  const canvas = node.querySelector("canvas");
+  node.querySelector("h2").textContent = title;
+  canvas.setAttribute("aria-label", title + " view of the Gaussian");
+  const entry = {
+    title, canvas, plot: node.querySelector(".plot"), metrics: node.querySelector(".metrics"),
+    size: node.querySelector(".view-size"), field, image: null, imageUrl: null,
+  };
+  field("clear-image").addEventListener("click", () => setImage(entry, null));
+  byId("views").append(node);
+  return entry;
+}
+
+const views = ["Front", "Side", "Top"].map(makeView);
+const sampleViews = [
+  [[1,0,0,0], [0,1,0,0], [0,0,1,-5], [0,0,0,1]],
+  [[0,0,-1,0], [0,1,0,0], [1,0,0,-5], [0,0,0,1]],
+  [[1,0,0,0], [0,0,-1,0], [0,1,0,-5], [0,0,0,1]],
+];
+const sampleProjection = columnMajor([[.75,0,0,0], [0,1,0,0], [0,0,-1.2,-2.2], [0,0,-1,0]]);
+
+function configure(entry, data) {
+  for (const name of ["view", "projection", "model"]) {
+    entry.field(name).value = data[name] ? JSON.stringify(data[name]) : "";
+  }
+  entry.field("width").value = data.width;
+  entry.field("height").value = data.height;
+  setImage(entry, data.imageUrl ?? null);
+}
+
+function setImage(entry, url) {
+  entry.imageUrl = url;
+  entry.image = null;
+  entry.field("clear-image").hidden = !url;
+  if (url) {
+    const image = new Image();
+    image.onload = () => {
+      if (entry.imageUrl !== url) return;
+      entry.image = image;
+      scheduleRender();
+    };
+    image.onerror = () => {
+      if (entry.imageUrl !== url) return;
+      setImage(entry, null);
+      setImportStatus(entry.title + " capture image could not be decoded.", true);
+    };
+    image.src = url;
+  }
+  scheduleRender();
+}
+
+function draw(entry, result, width, height) {
+  const { canvas, plot, image } = entry;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.max(1, Math.round(plot.clientWidth * dpr));
+  canvas.height = Math.max(1, Math.round(plot.clientHeight * dpr));
+  const ctx = canvas.getContext("2d");
+  ctx.scale(dpr, dpr);
+  const availableWidth = canvas.width / dpr;
+  const availableHeight = canvas.height / dpr;
+  const scale = Math.min(availableWidth / width, availableHeight / height);
+  const frameWidth = width * scale;
+  const frameHeight = height * scale;
+  ctx.translate((availableWidth - frameWidth) / 2, (availableHeight - frameHeight) / 2);
+  ctx.beginPath();
+  ctx.rect(0, 0, frameWidth, frameHeight);
+  ctx.clip();
+  if (image) {
+    ctx.drawImage(image, 0, 0, frameWidth, frameHeight);
+  } else {
+    ctx.fillStyle = "#213332";
+    ctx.fillRect(0, 0, frameWidth, frameHeight);
+    for (let i = 1; i < 8; i++) {
+      ctx.beginPath();
+      ctx.strokeStyle = i === 4 ? "#60736b" : "#3b504a";
+      ctx.moveTo(i * frameWidth / 8, 0);
+      ctx.lineTo(i * frameWidth / 8, frameHeight);
+      ctx.moveTo(0, i * frameHeight / 8);
+      ctx.lineTo(frameWidth, i * frameHeight / 8);
+      ctx.stroke();
+    }
+  }
+  if (!result || result.message) return;
+  ctx.translate(result.x * scale, result.y * scale);
+  ctx.save();
+  ctx.rotate(result.angle);
+  if (result.minor > 0) {
+    ctx.beginPath();
+    ctx.ellipse(0, 0, result.major * scale * 2, result.minor * scale * 2, 0, 0, 2 * Math.PI);
+    ctx.strokeStyle = "#ffcb99";
+    ctx.setLineDash([4, 4]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    ctx.ellipse(0, 0, result.major * scale, result.minor * scale, 0, 0, 2 * Math.PI);
+    ctx.fillStyle = "#ff946b55";
+    ctx.fill();
+  } else {
+    ctx.beginPath();
+    ctx.moveTo(-result.major * scale, 0);
+    ctx.lineTo(result.major * scale, 0);
+  }
+  ctx.strokeStyle = "#241d19";
+  ctx.lineWidth = 3;
+  ctx.stroke();
+  ctx.strokeStyle = "#ffb685";
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  ctx.restore();
+
+  ctx.beginPath();
+  ctx.moveTo(-5, 0);
+  ctx.lineTo(5, 0);
+  ctx.moveTo(0, -5);
+  ctx.lineTo(0, 5);
+  ctx.strokeStyle = "#241d19";
+  ctx.lineWidth = 3;
+  ctx.stroke();
+  ctx.strokeStyle = "#fff5df";
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+}
+
+const format = number => number.toFixed(2);
+
+function renderView(entry, gaussian) {
+  const readMatrix = (name, label, affine) => matrix(readNumbers(entry.field(name).value), label, affine);
+  let width = 800, height = 600, result = null;
+  let lines;
+  entry.metrics.classList.remove("error");
+  try {
+    ({ width, height } = dimensions(entry.field("width").valueAsNumber, entry.field("height").valueAsNumber));
+    const view = readMatrix("view", "World to camera", true);
+    const projection = readMatrix("projection", "Projection", false);
+    const model = entry.field("model").value.trim() ? readMatrix("model", "Local to world", true) : identity;
+    result = gaussian ? project(gaussian, { view, projection, model, width, height }) : null;
+    if (!result) lines = ["Check the shared Gaussian inputs."];
+    else if (result.message) lines = [result.message, "Depth " + format(result.depth)];
+    else lines = [
+      "Center (" + format(result.x) + ", " + format(result.y) + ") px · depth " + format(result.depth),
+      "1σ radii " + format(result.major) + " × " + format(result.minor) + " px" + (result.outside ? " · center off image" : ""),
+    ];
+  } catch (error) {
+    entry.metrics.classList.add("error");
+    lines = [error.message];
+  }
+  entry.size.textContent = width + " × " + height;
+  entry.plot.style.aspectRatio = width + " / " + height;
+  entry.metrics.replaceChildren(...lines.map(line => {
+    const span = document.createElement("span");
+    span.textContent = line;
+    return span;
+  }));
+  entry.canvas.setAttribute("aria-label", entry.title + ". " + lines.join(". "));
+  draw(entry, result, width, height);
+}
+
+let renderFrame = 0;
+function scheduleRender() {
+  if (renderFrame) return;
+  renderFrame = requestAnimationFrame(() => {
+    renderFrame = 0;
+    let gaussian = null;
+    byId("gaussian-error").textContent = "";
+    try { gaussian = readGaussian(); }
+    catch (error) { byId("gaussian-error").textContent = error.message; }
+    views.forEach(entry => renderView(entry, gaussian));
+  });
+}
+
+function setImportStatus(message, error = false) {
+  byId("import-status").textContent = message;
+  byId("import-status").classList.toggle("error", error);
+}
+
+function importCaptures() {
+  try {
+    const captures = JSON.parse(byId("capture-json").value);
+    if (!Array.isArray(captures) || captures.length !== views.length) {
+      throw new Error("Paste the array containing all three Apartment captures.");
+    }
+    const data = views.map(({ title }) => {
+      const snapshot = captures.find(capture => capture?.title === title)?.snapshot;
+      if (!snapshot) throw new Error("Missing " + title + " capture.");
+      const { width, height } = dimensions(snapshot.image?.width, snapshot.image?.height);
+      const url = snapshot.image?.dataUrl;
+      return {
+        width, height,
+        view: matrix(snapshot.camera?.inverseWorldMatrix, title + " view matrix", true),
+        projection: matrix(snapshot.camera?.projectionMatrix, title + " projection matrix"),
+        model: snapshot.splat ? matrix(snapshot.splat.matrixWorld, title + " model matrix", true) : null,
+        imageUrl: typeof url === "string" && /^data:image\/(?:jpeg|png|webp);base64,/i.test(url) ? url : null,
+      };
+    });
+    views.forEach((entry, i) => configure(entry, data[i]));
+    byId("capture-json").value = "";
+    setImportStatus("Imported Front, Side, and Top.");
+  } catch (error) {
+    setImportStatus(error instanceof SyntaxError ? "Paste valid JSON from the DevTools command." : error.message, true);
+  }
+}
+
+function loadExample() {
+  ["1, 0.5, 2", "0.32, 0.13, 0.2", "0, 0, 0.258819, 0.965926"].forEach((value, i) => {
+    gaussianFields[i].value = value;
+  });
+  views.forEach((entry, i) => configure(entry, {
+    width: 800, height: 600, view: columnMajor(sampleViews[i]), projection: sampleProjection,
+  }));
+  setImportStatus("");
+}
+
+byId("load-example").addEventListener("click", loadExample);
+byId("import-captures").addEventListener("click", importCaptures);
+byId("views").addEventListener("input", scheduleRender);
+gaussianFields.forEach(field => field.addEventListener("input", scheduleRender));
+const observer = new ResizeObserver(scheduleRender);
+views.forEach(({ plot }) => observer.observe(plot));
+loadExample();
+</script>
+</body>
+</html>

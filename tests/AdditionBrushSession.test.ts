@@ -38,6 +38,7 @@ function setup(t: TestContext, overrides: Partial<SubtractBrushSessionOptions> =
   const previous = { window: globals.window, document: globals.document };
   const body = new ElementStub();
   const canvas = new ElementStub();
+  canvas.style.cursor = "crosshair";
   const frames: Array<() => void> = [];
   const timers: Array<() => void> = [];
   const browser = Object.assign(new EventTarget(), {
@@ -46,7 +47,7 @@ function setup(t: TestContext, overrides: Partial<SubtractBrushSessionOptions> =
   });
   Object.assign(globals, {
     window: browser,
-    document: { body, head: new ElementStub(), createElement: () => new ElementStub() },
+    document: { body, head: new ElementStub(), createElement: () => new ElementStub(), elementFromPoint: () => canvas },
   });
   const identity = new THREE.Matrix4();
   const session = new SubtractBrushSession({
@@ -81,6 +82,8 @@ function setup(t: TestContext, overrides: Partial<SubtractBrushSessionOptions> =
   return {
     session,
     points,
+    canvas,
+    cursor: find(node => node.className === "subtract-brush__cursor"),
     status: () => find(node => node.attributes.get("role") === "status").textContent,
     stats: () => find(node => node.className === "subtract-brush__stats").textContent,
     button: (label: string) => find(node => node.textContent === label),
@@ -88,6 +91,19 @@ function setup(t: TestContext, overrides: Partial<SubtractBrushSessionOptions> =
       const input = find(node => node.attributes.get("aria-label") === "OBB expansion margin in world units");
       input.value = String(value);
       input.dispatchEvent(new Event("input"));
+    },
+    radius(value: number) {
+      const input = find(node => node.attributes.get("aria-label") === "Brush radius in CSS pixels");
+      input.value = String(value);
+      input.dispatchEvent(new Event("input"));
+    },
+    hover(x: number, type = "pointerenter") {
+      const event = Object.assign(new Event(type), { pointerType: "mouse", clientX: x, clientY: 200 });
+      if (type === "pointerenter") canvas.dispatchEvent(event);
+      else {
+        Object.defineProperty(event, "target", { value: canvas });
+        browser.dispatchEvent(event);
+      }
     },
     stroke(x: number) {
       const pointer = { pointerId: 1, button: 0, clientX: x, clientY: 200 };
@@ -129,6 +145,9 @@ test("opening Add schedules one scan and the initial results are immediately bru
   assert.doesNotMatch(brush.stats(), /0 candidates/);
   assert.deepEqual(margins, []);
   assert.equal(brush.button("Refresh Candidates").disabled, true);
+  brush.hover(200);
+  assert.equal(brush.cursor.style.display, "none");
+  assert.equal(brush.canvas.style.cursor, "crosshair");
   brush.stroke(200);
   assert.equal(brush.button("Apply").disabled, true);
 
@@ -136,7 +155,20 @@ test("opening Add schedules one scan and the initial results are immediately bru
   assert.deepEqual(margins, [0]);
   assert.match(brush.status(), /Candidates ready · scanned 600 in 12.3 ms/);
   assert.match(brush.stats(), /^1 candidate ·/);
+  assert.equal(brush.cursor.style.display, "block");
+  assert.equal(brush.cursor.style.width, "64px");
+  assert.equal(brush.canvas.style.cursor, "none");
+  brush.hover(215, "pointermove");
+  assert.equal(brush.cursor.style.left, "215px");
+  assert.equal(brush.cursor.style.top, "200px");
+  assert.equal(brush.points.geometry.drawRange.count, 0);
+  brush.radius(40);
+  assert.equal(brush.cursor.style.width, "80px");
   brush.stroke(200);
+  assert.equal(brush.cursor.style.display, "block");
+  brush.canvas.dispatchEvent(new Event("pointerleave"));
+  assert.equal(brush.cursor.style.display, "none");
+  assert.equal(brush.canvas.style.cursor, "crosshair");
   const { geometry } = brush.points;
   assert.equal(geometry.drawRange.count, 1);
   assert.equal(geometry.getAttribute("position").count, 1);
@@ -237,6 +269,8 @@ test("Subtract starts with its existing preview capacity and never schedules a c
   await brush.afterFrame();
   const { geometry } = brush.points;
   assert.equal(geometry.getAttribute("position").count, 2);
+  brush.hover(190);
+  assert.equal(brush.cursor.style.display, "block");
   brush.stroke(200);
   assert.equal(geometry.drawRange.count, 1);
   assert.deepEqual([...geometry.getAttribute("position").array.slice(0, 3)], [0, 0, -2]);
