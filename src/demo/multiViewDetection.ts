@@ -25,6 +25,8 @@ export interface MultiViewObjectDetection {
 }
 
 export interface SelectedMultiViewObject {
+  /** Gemini object IDs are unique within this response. */
+  readonly responseId: number;
   readonly objectId: string;
   readonly label: string;
   readonly description: string;
@@ -341,6 +343,7 @@ export async function buildBudgetedMultiViewBody(
 }
 
 export interface MultiViewWorkflowState {
+  readonly responseId: number;
   readonly detections: readonly MultiViewObjectDetection[];
   readonly detectionResultAvailable: boolean;
   readonly detectionLoading: boolean;
@@ -351,8 +354,11 @@ export interface MultiViewWorkflowState {
   readonly selectionConfirmed: boolean;
 }
 
+let responseSequence = 0;
+
 /** Small state machine for retry, review, and the explicit downstream handoff. */
 export class MultiViewDetectionWorkflow {
+  private responseId = 0;
   private detections: readonly MultiViewObjectDetection[] = [];
   private detectionResultAvailable = false;
   private detectionLoading = false;
@@ -366,6 +372,7 @@ export class MultiViewDetectionWorkflow {
 
   state(): MultiViewWorkflowState {
     return {
+      responseId: this.responseId,
       detections: this.detections,
       detectionResultAvailable: this.detectionResultAvailable,
       detectionLoading: this.detectionLoading,
@@ -395,6 +402,7 @@ export class MultiViewDetectionWorkflow {
 
   resolveRequest(requestId: number, detections: readonly MultiViewObjectDetection[]): boolean {
     if (!this.detectionLoading || requestId !== this.activeRequest) return false;
+    this.responseId = ++responseSequence;
     this.detections = detections;
     this.detectionResultAvailable = true;
     this.detectionLoading = false;
@@ -446,6 +454,7 @@ export class MultiViewDetectionWorkflow {
     if (!object) return null;
     const retainedCaptures = captures as readonly PresentationCapture[];
     this.selectedObject = Object.freeze({
+      responseId: this.responseId,
       objectId: object.id,
       label: object.label,
       description: object.description,

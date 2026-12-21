@@ -76,7 +76,6 @@ export class HoverTint {
   private readonly space: "world" | "splat";
 
   private _boxInv = new THREE.Matrix4();
-  private _m = new THREE.Matrix4();
 
   constructor(private splat: SplatMesh, options: HoverTintOptions = {}) {
     this.space = options.space ?? "world";
@@ -158,19 +157,17 @@ export class HoverTint {
     this.splat.updateVersion();
   }
 
-  /** Recompute uniforms if the hovered world box or splat mesh moved. */
+  /** Recompute uniforms when the box changes or a world-space tint's splat moves. */
   refresh(): void {
     if (this.disposed) return;
     const obb = this.current;
     if (!obb) return;
+    obb.getWorldMatrix(this._boxInv).invert();
     if (this.space === "world") {
       this.splat.updateWorldMatrix(true, false);
-      this._boxInv.copy(obb.getWorldMatrix()).invert();
-      this._m.multiplyMatrices(this._boxInv, this.splat.matrixWorld);
-    } else {
-      this._m.identity();
+      this._boxInv.multiply(this.splat.matrixWorld);
     }
-    this.splatToBox.value.copy(this._m);
+    this.splatToBox.value.copy(this._boxInv);
     this.halfExtents.value.copy(obb.halfExtents);
   }
 

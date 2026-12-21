@@ -14,6 +14,8 @@ export const dyno = {
   dynoSampler2D: (v: unknown) => ({ value: v }),
   dynoInt: (v: number) => ({ value: v }),
   dynoFloat: (v: number) => ({ value: v }),
+  dynoMat4: (v: THREE.Matrix4) => ({ value: v }),
+  dynoVec3: (v: THREE.Vector3) => ({ value: v }),
   unindentLines: (s: string) => s,
   dynoBlock: (_i: unknown, _o: unknown, fn: (x: { gsplat: unknown }) => unknown) => ({ block: fn }),
 };

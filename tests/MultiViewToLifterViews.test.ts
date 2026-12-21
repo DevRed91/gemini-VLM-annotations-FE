@@ -19,6 +19,7 @@ function selection(): SelectedMultiViewObject {
     snapshot: { id: `snapshot-${slot}`, worldGeneration: 3, image: { width: 4, height: 4 } },
   })) as unknown as PresentationCapture[];
   return {
+    responseId: 1,
     objectId: "main-table",
     label: "Main table",
     description: "The table",

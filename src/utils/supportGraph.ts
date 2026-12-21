@@ -30,6 +30,7 @@ interface Footprint {
 }
 
 const EPSILON = 1e-8;
+const MIN_VERTICAL_ALIGNMENT = Math.cos(Math.PI / 90);
 
 function compareIds(a: string, b: string): number {
   return a === b ? 0 : a < b ? -1 : 1;
@@ -39,28 +40,42 @@ function footprint(object: GraphObject): Footprint | undefined {
   if (spatialGeometryKind(object) === "point") return undefined;
   const { size, position, quaternion } = object.worldObb;
   if ([size.x, size.y, size.z].some((extent) => !Number.isFinite(extent) || extent <= EPSILON)) return undefined;
-  const up = new Vector3(0, 1, 0).applyQuaternion(quaternion);
-  if (up.distanceToSquared(new Vector3(0, 1, 0)) > EPSILON) return undefined;
-
-  const x = size.x / 2;
-  const z = size.z / 2;
-  const corners = [[-x, -z], [x, -z], [x, z], [-x, z]].map(([u, v]) => {
-    const offset = new Vector3(u, 0, v).applyQuaternion(quaternion);
-    return new Vector2(position.x + offset.x, position.z + offset.z);
-  });
+  const axes = [
+    { direction: new Vector3(1, 0, 0).applyQuaternion(quaternion), extent: size.x },
+    { direction: new Vector3(0, 1, 0).applyQuaternion(quaternion), extent: size.y },
+    { direction: new Vector3(0, 0, 1).applyQuaternion(quaternion), extent: size.z },
+  ];
+  // PCA orders axes by variance. Any of them can represent the vertical side.
+  const vertical = axes.find(({ direction }) => Math.abs(direction.y) >= MIN_VERTICAL_ALIGNMENT);
+  if (!vertical) return undefined;
+  const [first, second] = axes.filter((axis) => axis !== vertical);
+  const horizontalHalf = ({ direction, extent }: typeof first) =>
+    new Vector2(direction.x, direction.z).multiplyScalar(extent / 2);
+  const a = horizontalHalf(first);
+  const b = horizontalHalf(second);
+  const center = new Vector2(position.x, position.z);
+  const corners = [
+    center.clone().sub(a).sub(b),
+    center.clone().add(a).sub(b),
+    center.clone().add(a).add(b),
+    center.clone().sub(a).add(b),
+  ];
+  const signedArea = 4 * a.cross(b);
+  if (signedArea < 0) corners.reverse();
+  const height = axes.reduce((sum, { direction, extent }) => sum + Math.abs(direction.y) * extent, 0);
   return {
     id: object.objectId,
     corners,
-    area: size.x * size.z,
+    area: Math.abs(signedArea),
     centerY: position.y,
-    minY: position.y - size.y / 2,
-    maxY: position.y + size.y / 2,
-    height: size.y,
-    shortSide: Math.min(size.x, size.z),
+    minY: position.y - height / 2,
+    maxY: position.y + height / 2,
+    height,
+    shortSide: 2 * Math.min(a.length(), b.length()),
   };
 }
 
-/** Clip one CCW rectangle against the four sides of the other in XZ. */
+/** Clip one CCW footprint against the four sides of the other in XZ. */
 function intersectionArea(subject: Footprint, clip: Footprint): number {
   let polygon = subject.corners;
   for (let i = 0; i < clip.corners.length && polygon.length > 0; i++) {
@@ -87,7 +102,7 @@ function intersectionArea(subject: Footprint, clip: Footprint): number {
   return Math.abs(twiceArea) / 2;
 }
 
-/** For disjoint rectangles a closest pair includes a vertex of one rectangle. */
+/** For disjoint footprints a closest pair includes a vertex of one footprint. */
 function footprintGap(a: Footprint, b: Footprint): number {
   function vertexToEdges(vertices: Vector2[], edges: Vector2[]): number {
     let best = Infinity;

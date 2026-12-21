@@ -122,7 +122,7 @@ try {
     const viewer = window.__sl.viewer;
     const annotation = viewer.annotations.find((item) => item.sourceObjectId === "validation-main-table");
     const highlighter = viewer.objectHighlighter;
-    const selection = highlighter?.getIndexSelection("multi-view:validation-main-table");
+    const selection = annotation?.transformObjectId && highlighter?.getIndexSelection(annotation.transformObjectId);
     return {
       annotationCount: viewer.annotations.filter((item) => item.sourceObjectId === "validation-main-table").length,
       label: annotation?.element.querySelector(".annotation-label")?.textContent,
@@ -153,20 +153,88 @@ try {
   await page.waitForFunction(() => document.querySelector(".pres__review").style.display === "none", null, { timeout: 120000 });
   const replaced = await page.evaluate(() => {
     const viewer = window.__sl.viewer;
+    const annotation = viewer.annotations.find((item) => item.sourceObjectId === "validation-main-table");
     return {
       count: viewer.annotations.filter((item) => item.sourceObjectId === "validation-main-table").length,
-      labelId: viewer.objectHighlighter.getIndexSelection("multi-view:validation-main-table")?.labelId,
+      labelId: annotation?.transformObjectId && viewer.objectHighlighter.getIndexSelection(annotation.transformObjectId)?.labelId,
     };
   });
   assert.equal(replaced.count, 1, "reconfirming must not stack scene tags");
   assert.equal(replaced.labelId, placed.labelId, "the stable object key must reuse its GPU mask label");
-  assert.deepEqual(errors, [], `page errors: ${errors.join(" | ")}`);
   console.log("PASS  same-object confirmation replaces the previous tag without page errors");
   await page.screenshot({ path: `${outDir}/multi-view-annotation.png` });
+
+  const regressions = await page.evaluate(async () => {
+    const viewer = window.__sl.viewer;
+    const selected = window.__demo.state().presentation.selectedObject;
+    const original = viewer.annotations[0];
+    const owner = original.selectionOwner;
+    const originalIds = owner.getIndexSelection(original.transformObjectId).selectedIds;
+    const peer = await viewer.annotateMultiViewObject({ ...selected, responseId: -1 });
+    if (!peer) throw new Error("Expected the same Gemini ID in another response to place an independent annotation");
+    const peerIds = owner.getIndexSelection(peer.transformObjectId).selectedIds;
+    original.manualBox = true;
+    peer.manualBox = true;
+    viewer.persistAnnotationMetadata(original, original.label);
+    viewer.persistAnnotationMetadata(peer, peer.label);
+
+    original.element.querySelector(".annotation-pin").click();
+    peer.element.querySelector(".annotation-pin").click();
+    const switchedGizmo = viewer.activeTransformAnnotation === peer && !original.transformControls;
+    const openedBoxEditor = viewer.beginBoxEdit(peer);
+    viewer.setChatSelection([original.apartmentId]);
+    viewer.clearChatSelection();
+    const draftVisibility = [original.helper.visible, peer.helper.visible];
+    viewer.endBoxEdit(peer, { reopen: false });
+    const settledVisibility = [original.helper.visible, peer.helper.visible];
+
+    const confirmation = { replaceAnnotationId: original.apartmentId };
+    const failed = await viewer.annotateMultiViewObject({ ...selected, observations: [] }, undefined, confirmation);
+    const afterFailure = owner.getIndexSelection(original.transformObjectId)?.selectedIds;
+    const keptOriginal = failed === null && viewer.annotations.includes(original) &&
+      Boolean(viewer.annotationMetadataStore.get(original.apartmentId)?.manualBox) &&
+      originalIds.length === afterFailure?.length && originalIds.every((id, index) => id === afterFailure[index]);
+
+    const wrongTarget = await viewer.annotateMultiViewObject(selected, undefined, { replaceAnnotationId: peer.apartmentId });
+    const replacement = await viewer.annotateMultiViewObject(selected, undefined, confirmation);
+    const afterReplacement = owner.getIndexSelection(peer.transformObjectId)?.selectedIds;
+    const keptPeer = viewer.annotations.includes(peer) && Boolean(viewer.annotationMetadataStore.get(peer.apartmentId)?.manualBox) &&
+      peerIds.length === afterReplacement?.length && peerIds.every((id, index) => id === afterReplacement[index]);
+    const fromNewResponse = await viewer.annotateMultiViewObject({ ...selected, responseId: -2 }, undefined,
+      { replaceAnnotationId: peer.apartmentId });
+    return {
+      distinctKeys: original.transformObjectId !== peer.transformObjectId,
+      switchedGizmo,
+      openedBoxEditor,
+      draftVisibility,
+      settledVisibility,
+      keptOriginal,
+      rejectedWrongTarget: wrongTarget === null,
+      replacedOriginal: Boolean(replacement && replacement.selectionId === original.selectionId &&
+        !viewer.annotations.includes(original) && !viewer.annotationMetadataStore.get(original.apartmentId)),
+      keptPeer,
+      retiredDistinctSelection: Boolean(fromNewResponse && !viewer.annotations.includes(peer) &&
+        !viewer.annotationMetadataStore.get(peer.apartmentId) && !owner.getIndexSelection(peer.transformObjectId)),
+    };
+  });
+  assert.deepEqual(regressions, {
+    distinctKeys: true,
+    switchedGizmo: true,
+    openedBoxEditor: true,
+    draftVisibility: [true, false],
+    settledVisibility: [true, true],
+    keptOriginal: true,
+    rejectedWrongTarget: true,
+    replacedOriginal: true,
+    keptPeer: true,
+    retiredDistinctSelection: true,
+  });
+  assert.deepEqual(errors, [], `page errors: ${errors.join(" | ")}`);
+  console.log("PASS  scoped replacement, failed lift, gizmo switching and wireframe visibility");
 } finally {
   await browser?.close();
-  if (server) {
-    server.kill("SIGTERM");
+  if (server?.exitCode === null && server.signalCode === null) {
+    server.kill();
     await new Promise((resolve) => server.once("exit", resolve));
   }
 }

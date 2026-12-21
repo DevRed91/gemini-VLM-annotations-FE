@@ -11,15 +11,15 @@ export class ChatPanel {
   private open = false;
   private readonly onSubmit: (message: string) => void;
   private readonly onClear: () => void;
-  private readonly onSelectResult: (annotationId: string) => void;
-  private readonly onSelectAllResults: (annotationIds: readonly string[]) => void;
+  private readonly onSelectResult: (annotationId: string, messageId: number) => void;
+  private readonly onSelectAllResults: (annotationIds: readonly string[], messageId: number) => void;
   private readonly onClearSelection: () => void;
 
   constructor(
     onSubmit: (message: string) => void,
     onClear: () => void,
-    onSelectResult: (annotationId: string) => void,
-    onSelectAllResults: (annotationIds: readonly string[]) => void,
+    onSelectResult: (annotationId: string, messageId: number) => void,
+    onSelectAllResults: (annotationIds: readonly string[], messageId: number) => void,
     onClearSelection: () => void,
   ) {
     this.onSubmit = onSubmit;
@@ -123,7 +123,7 @@ export class ChatPanel {
         selectButton.setAttribute("aria-label", `Select ${item.label} (${item.annotationId}) in scene`);
         selectButton.addEventListener("click", (event) => {
           event.stopPropagation();
-          this.onSelectResult(item.annotationId);
+          this.onSelectResult(item.annotationId, message.id);
         });
         row.append(details, id, status, selectButton);
         list.appendChild(row);
@@ -138,7 +138,7 @@ export class ChatPanel {
       selectAllButton.textContent = "Select all in scene";
       selectAllButton.addEventListener("click", (event) => {
         event.stopPropagation();
-        this.onSelectAllResults(message.results?.map((item) => item.annotationId) ?? []);
+        this.onSelectAllResults(message.results?.map((item) => item.annotationId) ?? [], message.id);
       });
       const clearSelectionButton = document.createElement("button");
       clearSelectionButton.type = "button";

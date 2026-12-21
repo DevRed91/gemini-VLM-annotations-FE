@@ -118,7 +118,7 @@ function selection(
   captures: PresentationCapture[],
 ): SelectedMultiViewObject {
   return Object.freeze({
-    objectId, label, description: `${label} description`,
+    responseId: 1, objectId, label, description: `${label} description`,
     observations, peerDetections: [], captures: Object.freeze([...captures]), confirmedAtIso: "2026-11-13T10:00:00.000Z",
   });
 }

@@ -52,7 +52,7 @@ export interface SceneAnnotationRecord {
   readonly dimensions?: AnnotationDimensionsJson;
   /** True once the user has hand-edited the box; a later detection must not silently replace it. */
   readonly manualBox?: boolean;
-  /** Detection identity the annotation came from, so a rerun can recognise its manual edit. */
+  /** The object ID from the original Gemini response. */
   readonly sourceObjectId?: string;
 }
 
@@ -244,11 +244,12 @@ export class SceneAnnotationMetadataStore {
     return this.list().find((record) => record.annotationId === annotationId);
   }
 
-  save(record: SceneAnnotationRecord): void {
+  /** Save the record, optionally superseding one previous annotation in the same write. */
+  save(record: SceneAnnotationRecord, replaceAnnotationId?: string): void {
     const normalized = normalizeRecord(record);
     const scene = this.load();
     const annotations = scene.annotations.filter(
-      (item) => item.annotationId !== normalized.annotationId,
+      (item) => item.annotationId !== normalized.annotationId && item.annotationId !== replaceAnnotationId,
     );
     annotations.push(normalized);
     this.persist({ ...scene, annotations });

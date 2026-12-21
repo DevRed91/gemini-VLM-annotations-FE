@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Matrix4, Quaternion, Vector3 } from "three";
 import { OBB } from "../src/utils/obb.ts";
-import { transformObb } from "../src/utils/obbFit.ts";
+import { fitOBB, transformObb } from "../src/utils/obbFit.ts";
 import { SpatialObjectRegistry } from "../src/utils/spatialObjectRegistry.ts";
 import {
   carrySupportedDelta,
@@ -52,6 +52,24 @@ test("rotated footprints support tight contact and reject AABB-only overlap or v
   assert.ok(supports[0].confidence > 0.8 && supports[0].confidence <= 1);
   assert.deepEqual(JSON.parse(JSON.stringify(edges)), edges);
   assert.ok(edges.every((edge) => !["point", "tilted"].some((id) => edge.sourceId === id || edge.targetId === id)));
+});
+
+test("PCA boxes can support objects when their local Y axis is horizontal", () => {
+  const registry = new SpatialObjectRegistry();
+  const yaw = new Quaternion().setFromAxisAngle(new Vector3(0, 1, 0), Math.PI / 3);
+  const points = [-1, 1].flatMap((x) => [-0.4, 0.4].flatMap((y) =>
+    [-0.6, 0.6].map((z) => new Vector3(x, y + 0.4, z).applyQuaternion(yaw))));
+  const table = fitOBB(points, { margin: 0 })!.obb;
+  assert.ok(Math.abs(new Vector3(0, 1, 0).applyQuaternion(table.quaternion).y) < 1e-6);
+  add(registry, "table", "Table", table);
+  const childCenter = new Vector3(0.7, 0.9, 0).applyQuaternion(yaw);
+  add(registry, "box", "Box", box(childCenter.toArray(), [0.2, 0.2, 0.2]));
+  const edge = registry.listRelations().find((relation) => relation.relation === "supported_by");
+  assert.deepEqual([edge?.sourceId, edge?.targetId, edge?.lockedForTransform], ["box", "table", true]);
+  table.quaternion.premultiply(new Quaternion().setFromAxisAngle(new Vector3(1, 0, 0), Math.PI / 180));
+  registry.update("table", { worldObb: table });
+  assert.ok(registry.listRelations().some((relation) => relation.relation === "supported_by"),
+    "a small fit error still permits support inference");
 });
 
 test("primary support is deterministic and carries connected descendants only", () => {

@@ -39,6 +39,13 @@ export interface DirectIndexSelectionOptions {
   fallbackObb?: OBB;
   /** Show the selected label's color tint. Defaults to the owner's setting. */
   tinted?: boolean;
+  /** Reset the pose when replacing an existing selection. */
+  resetTransform?: boolean;
+  /**
+   * Prepare a companion update in the same queue turn as the mask write.
+   * Returning false, throwing, or having no valid indices leaves the mask intact.
+   */
+  beforeCommit?: (labelId: number, selectedIds: Uint32Array) => boolean;
 }
 
 export interface GaussianObjectHighlighterOptions {
@@ -235,22 +242,27 @@ export class GaussianObjectHighlighter {
     }
     const cleanIndices = Uint32Array.from(unique).sort();
 
-    let labelId = this.labelByObjectId.get(objectId);
-    if (labelId === undefined) {
-      labelId = this.allocateObjectId();
-      this.labelByObjectId.set(objectId, labelId);
-      this.objectIdByLabel.set(labelId, objectId);
+    let requestedLabel = this.labelByObjectId.get(objectId);
+    if (requestedLabel === undefined && !options.beforeCommit) {
+      requestedLabel = this.reserveIndexLabel(objectId);
     }
-    const label = labelId;
-    const existing = this.indexSelections.get(label);
+    const existing = requestedLabel === undefined ? undefined : this.indexSelections.get(requestedLabel);
     const requestGeneration = existing?.requestGeneration ?? 0;
     const worldGeneration = this.worldGeneration;
 
     return this.enqueue(() => {
+      const assignedLabel = this.labelByObjectId.get(objectId);
+      const label = assignedLabel ?? this.nextObjectId;
       if (!this.isIndexRequestCurrent(label, requestGeneration, worldGeneration)) return null;
+      if (options.beforeCommit) {
+        if (cleanIndices.length === 0) return null;
+        if (label > 255) throw new RangeError("At most 255 Gaussian object IDs can be allocated per world");
+        if (!options.beforeCommit(label, cleanIndices.slice())) return null;
+      }
+      if (assignedLabel === undefined) this.reserveIndexLabel(objectId);
       const maskUpdate = this.mask.replaceLabel(label, cleanIndices);
       if (options.tinted !== undefined) this.mask.setLabelTinted(label, options.tinted);
-      if (cleanIndices.length === 0) this.mask.clearLabelTransform(label);
+      if (options.resetTransform || cleanIndices.length === 0) this.mask.clearLabelTransform(label);
       if (cleanIndices.length > 0) {
         this.indexSelections.set(label, {
           objectId,
@@ -478,6 +490,13 @@ export class GaussianObjectHighlighter {
       throw new RangeError("At most 255 Gaussian object IDs can be allocated per world");
     }
     return this.nextObjectId++;
+  }
+
+  private reserveIndexLabel(objectId: string): number {
+    const label = this.allocateObjectId();
+    this.labelByObjectId.set(objectId, label);
+    this.objectIdByLabel.set(label, objectId);
+    return label;
   }
 
   private assertObjectId(objectId: number): void {

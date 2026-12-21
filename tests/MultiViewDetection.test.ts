@@ -123,6 +123,11 @@ test("review requires explicit selection, supports switching, and preserves the 
   assert.equal(selected?.captures[0].snapshot.camera.position.x, 1);
   assert.equal(selected?.captures[1].capturedAtIso, captures[1].capturedAtIso);
   assert.equal(workflow.state().selectionConfirmed, true);
+  assert.equal(workflow.confirm(captures)?.responseId, selected.responseId);
+  const nextRequest = workflow.beginRequest()!;
+  workflow.resolveRequest(nextRequest, objects);
+  workflow.select(selected.objectId);
+  assert.notEqual(workflow.confirm(captures)?.responseId, selected.responseId);
 });
 
 test("recapturing invalidates stale in-flight detections", () => {

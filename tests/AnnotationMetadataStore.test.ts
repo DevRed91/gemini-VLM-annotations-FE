@@ -94,6 +94,23 @@ describe("scene annotation metadata persistence", () => {
     assert.deepEqual(store.list(), []);
   });
 
+  test("saving a replacement supersedes exactly one stored annotation in a single write", () => {
+    const storage = new MemoryStorage();
+    const store = createSceneAnnotationMetadataStore("/scene.sog", storage);
+    const first = record("annotation-1", "Chair");
+    const peer = record("annotation-2", "Chair");
+    const next = record("annotation-3", "Chair");
+    store.save(first);
+    store.save(peer);
+    const save = storage.setItem.bind(storage);
+    storage.setItem = () => { throw new Error("storage full"); };
+    assert.throws(() => store.save(next, first.annotationId), /storage full/);
+    assert.deepEqual(store.list(), [first, peer]);
+    storage.setItem = save;
+    store.save(next, first.annotationId);
+    assert.deepEqual(store.list(), [peer, next]);
+  });
+
   test("corrupt or invalid records are ignored without exposing them", () => {
     const storage = new MemoryStorage();
     const store = createSceneAnnotationMetadataStore("/scene.sog", storage);

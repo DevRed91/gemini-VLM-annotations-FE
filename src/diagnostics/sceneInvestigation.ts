@@ -12,9 +12,8 @@ function unavailable(objectId: string, reason: string) {
   return { status: "unavailable" as const, objectId, reason };
 }
 
-function getCommittedSelection(owner: InvestigationOwner | null, objectId: string) {
+function getCommittedSelection(owner: InvestigationOwner | null, objectId: string, key: string) {
   if (!owner || owner.mask.isDisposed) return unavailable(objectId, "no-active-cpu-mask");
-  const key = `multi-view:${objectId}`;
   const selection = owner.getIndexSelection(key);
   if (!selection) return unavailable(objectId, "no-committed-exact-index-selection");
   const label = owner.getLabelForObject(key);
@@ -35,8 +34,9 @@ export function inspectGaussianMembership(
   owner: InvestigationOwner | null,
   objectId: string,
   { includeIds = false }: MembershipInspectionOptions = {},
+  selectionKey = `multi-view:${objectId}`,
 ) {
-  const committed = getCommittedSelection(owner, objectId);
+  const committed = getCommittedSelection(owner, objectId, selectionKey);
   if (committed.status === "unavailable") return committed;
   const { labelId, selectedIds } = committed.selection;
   const { mask } = committed.owner;
@@ -150,6 +150,7 @@ export function sampleGaussianCandidates(
   objectId: string,
   worldObb: OBB,
   { mode, margin = 0, extentMultiplier = 3, limit = 32 }: GaussianCandidateOptions,
+  selectionKey = `multi-view:${objectId}`,
 ) {
   if (mode !== "selected" && mode !== "unselected") throw new TypeError("mode must be selected or unselected");
   if (!Number.isFinite(margin) || margin < 0) throw new RangeError("margin must be finite and non-negative");
@@ -158,7 +159,7 @@ export function sampleGaussianCandidates(
   if (!splat) return unavailable(objectId, "no-active-source");
   const unsupported = nonLodSplatRejectionReason(splat);
   if (unsupported) return unavailable(objectId, `unsupported-source:${unsupported}`);
-  const committed = getCommittedSelection(owner, objectId);
+  const committed = getCommittedSelection(owner, objectId, selectionKey);
   if (committed.status === "unavailable") return committed;
   if (splat.numSplats !== committed.owner.mask.numSplats) return unavailable(objectId, "source-mask-size-mismatch");
 

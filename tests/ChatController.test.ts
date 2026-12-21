@@ -1,7 +1,9 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { ChatController, type ChatViewState } from "../src/chat/ChatController.ts";
+import { searchObjects } from "../src/spatial/ObjectMatcher.ts";
 import type { SearchableObject } from "../src/spatial/types.ts";
+import type { SpatialEdge } from "../src/utils/supportGraph.ts";
 
 const inventory: SearchableObject[] = [
   { objectId: "annotation-1", semanticLabel: "Sofa", attributes: { obb: "cluster", color: "red" } },
@@ -61,6 +63,40 @@ describe("ChatController", () => {
     const reply = h.state.messages.at(-1)!;
     assert.match(reply.text, /updated after an annotation change/i);
     assert.deepEqual(reply.results?.map((item) => item.annotationId), ["annotation-1"]);
+  });
+
+  test("refreshes relational results and selection when spatial relations change", async () => {
+    const table = { objectId: "table", semanticLabel: "Table", attributes: { obb: "cluster" } };
+    const chair = { objectId: "chair", semanticLabel: "Chair", attributes: { obb: "cluster" } };
+    let relations: SpatialEdge[] = [{
+      sourceId: "chair", targetId: "table", relation: "tucked_under",
+      source: "geometry", confidence: 1, lockedForTransform: false,
+    }];
+    let selected: readonly string[] = [];
+    const controller = new ChatController(() => [table, chair], () => undefined,
+      (objects, query) => searchObjects(objects, query, { relations }), undefined, {
+        setChatSelection: (ids) => { selected = ids; },
+        clearChatSelection: () => { selected = []; },
+      });
+    controller.setSceneStatus("ready");
+    await controller.submitQuery("the chair under the table");
+    const reply = controller.getState().messages.at(-1)!;
+    assert.equal(reply.results?.[0]?.annotationId, "chair");
+    controller.selectAnnotation("chair", reply.id);
+    assert.deepEqual(selected, ["chair"]);
+
+    const original = relations;
+    relations = [];
+    controller.inventoryChanged();
+    assert.match(controller.getState().messages.at(-1)!.text, /^No matching annotated objects/);
+    assert.equal(controller.getState().messages.at(-1)?.results, undefined);
+    assert.deepEqual(selected, []);
+    controller.selectAnnotation("chair", reply.id);
+    assert.deepEqual(selected, [], "an old result row can no longer select the chair");
+
+    relations = original;
+    controller.inventoryChanged();
+    assert.equal(controller.getState().messages.at(-1)?.results?.[0]?.annotationId, "chair");
   });
 
   test("scene reload invalidates in-flight results and clears prior conversation", async () => {

@@ -33,10 +33,13 @@ export type InventoryProvider = () => readonly SearchableObject[] | null;
 export type ChatSearch = (inventory: readonly SearchableObject[], query: SearchQuery) => SearchResult;
 
 const ANNOTATION_SCOPE = "Search covers annotations in the current scene only; unannotated objects aren't included.";
+const SEARCH_FAILURE = "Search couldn't be completed. Please try a simpler object name.";
 
 /** Orchestrates parsing, deterministic matching, and user-facing chat messages. */
 export class ChatController {
   private messages: ChatMessage[] = [];
+  private readonly queries = new Map<number, SearchQuery>();
+  private resultSelection: { messageId: number; annotationIds: readonly string[] } | undefined;
   private loading = false;
   private sceneStatus: ChatSceneStatus = "loading";
   private sceneVersion = 0;
@@ -105,11 +108,13 @@ export class ChatController {
         this.pushMessage("assistant", "The current scene is unavailable, so its annotations can't be searched.");
         return;
       }
-      const result = this.search(inventory, parsed.query);
-      this.pushSearchResponse(result, inventory, parsed.query.quantifier ?? "all");
+      const id = ++this.messageSequence;
+      const response = this.searchResponse(id, this.search(inventory, parsed.query), inventory, parsed.query);
+      this.queries.set(id, parsed.query);
+      this.messages.push(response);
     } catch (error) {
       console.error("Spatial Search failed:", error);
-      this.pushMessage("assistant", "Search couldn't be completed. Please try a simpler object name.");
+      this.pushMessage("assistant", SEARCH_FAILURE);
     } finally {
       if (version === this.sceneVersion) {
         this.loading = false;
@@ -121,6 +126,7 @@ export class ChatController {
   clearConversation(): void {
     this.clearSelection();
     this.messages = [];
+    this.queries.clear();
     this.pushMessage("assistant", `Conversation cleared. ${ANNOTATION_SCOPE}`);
     this.emit();
   }
@@ -130,6 +136,7 @@ export class ChatController {
     this.sceneVersion++;
     this.sceneStatus = status;
     this.loading = false;
+    this.queries.clear();
     if (status === "loading") {
       this.messages = [];
       this.pushMessage("assistant", "Loading the current scene's annotations…");
@@ -143,72 +150,83 @@ export class ChatController {
     this.emit();
   }
 
-  selectAnnotation(annotationId: string): void {
-    if (this.sceneStatus !== "ready") return;
-    const inventory = this.getInventory();
-    const isValid = inventory?.some((object) => object.objectId === annotationId) ?? false;
-    this.selectionAdapter?.setChatSelection(isValid ? [annotationId] : []);
+  selectAnnotation(annotationId: string, messageId?: number): void {
+    this.selectAnnotations([annotationId], messageId);
   }
 
-  selectAnnotations(annotationIds: readonly string[]): void {
+  selectAnnotations(annotationIds: readonly string[], messageId?: number): void {
     if (this.sceneStatus !== "ready") return;
     const inventory = this.getInventory();
     if (!inventory) {
-      this.selectionAdapter?.clearChatSelection();
+      this.clearSelection();
       return;
     }
     const validIds = new Set(inventory.map((object) => object.objectId));
+    const resultIds = messageId === undefined ? undefined : this.resultIds(messageId);
     const requested = Array.isArray(annotationIds)
-      ? annotationIds.filter((annotationId) => validIds.has(annotationId))
+      ? annotationIds.filter((id) => validIds.has(id) && (!resultIds || resultIds.has(id)))
       : [];
+    this.resultSelection = messageId === undefined ? undefined : { messageId, annotationIds: requested };
     this.selectionAdapter?.setChatSelection(requested);
   }
 
   clearSelection(): void {
+    this.resultSelection = undefined;
     this.selectionAdapter?.clearChatSelection();
   }
 
-  /** Reconcile displayed hit rows after annotation creation or deletion. */
+  /** Refresh historical results against the current annotations and spatial relations. */
   inventoryChanged(): void {
+    if (this.queries.size === 0) return;
     const inventory = this.getInventory();
     if (!inventory) return;
-    const byId = new Map(inventory.map((object) => [object.objectId, object.semanticLabel]));
+    let changed = false;
     this.messages = this.messages.map((message) => {
-      if (!message.results) return message;
-      const results = message.results.flatMap((item) => {
-        const label = byId.get(item.annotationId);
-        return label === undefined ? [] : [{ ...item, label }];
-      });
-      if (results.length === message.results.length) return message;
-      if (results.length === 0) {
-        return { id: message.id, role: "assistant" as const, text: "Those annotations are no longer in the current scene." };
+      const query = this.queries.get(message.id);
+      if (!query) return message;
+      let next: ChatMessage;
+      try {
+        next = this.searchResponse(message.id, this.search(inventory, query), inventory, query);
+      } catch (error) {
+        console.error("Spatial Search refresh failed:", error);
+        next = { id: message.id, role: "assistant", text: SEARCH_FAILURE };
       }
-      const isUnique = results.length === 1 && message.quantifier === "one";
-      const currentResults = isUnique
-        ? results.map((item) => ({ ...item, status: "matched" as const }))
-        : results;
-      return {
-        ...message,
-        text: isUnique
-          ? "Found 1 matching annotation. Results updated after an annotation change."
-          : `Found ${results.length} matching annotation${results.length === 1 ? "" : "s"}. Results updated after an annotation change.`,
-        results: currentResults,
-      };
+      const updatedText = `${next.text} Results updated after an annotation change.`;
+      const before = message.results ?? [];
+      const after = next.results ?? [];
+      if ((message.text === next.text || message.text === updatedText) &&
+        before.length === after.length && before.every((item, index) =>
+        item.annotationId === after[index].annotationId && item.label === after[index].label &&
+        item.status === after[index].status)) {
+        return message;
+      }
+      changed = true;
+      return { ...next, text: updatedText };
     });
+    if (!changed) return;
+    if (this.resultSelection) {
+      const { messageId, annotationIds } = this.resultSelection;
+      const valid = this.resultIds(messageId);
+      if (annotationIds.some((id) => !valid.has(id))) this.selectAnnotations(annotationIds, messageId);
+    }
     this.emit();
   }
 
-  private pushSearchResponse(
+  private resultIds(messageId: number): ReadonlySet<string> {
+    return new Set(this.messages.find((message) => message.id === messageId)?.results?.map((item) => item.annotationId));
+  }
+
+  private searchResponse(
+    id: number,
     result: SearchResult,
     inventory: readonly SearchableObject[],
-    quantifier: SearchQuery["quantifier"],
-  ): void {
+    query: SearchQuery,
+  ): ChatMessage {
     if (result.status === "no-match") {
-      this.pushMessage("assistant", "No matching annotated objects found.");
-      return;
+      return { id, role: "assistant", text: "No matching annotated objects found." };
     }
     const byId = new Map(inventory.map((object) => [object.objectId, object.semanticLabel]));
-    const matchStatus = result.status as "matched" | "ambiguous";
+    const matchStatus = result.status;
     const results = result.annotationIds.flatMap((annotationId) => {
       const label = byId.get(annotationId);
       return label === undefined ? [] : [{
@@ -220,13 +238,7 @@ export class ChatController {
     const text = result.status === "ambiguous"
       ? `I found ${result.matchCount} matching objects. Please narrow your search.`
       : `Found ${result.matchCount} matching annotation${result.matchCount === 1 ? "" : "s"}.`;
-    this.messages.push({
-      id: ++this.messageSequence,
-      role: "assistant",
-      text,
-      results,
-      quantifier,
-    });
+    return { id, role: "assistant", text, results, quantifier: query.quantifier ?? "all" };
   }
 
   private pushMessage(role: ChatMessage["role"], text: string): void {

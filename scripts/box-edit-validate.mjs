@@ -467,10 +467,11 @@ try {
   const rerun = await page.evaluate(async () => {
     const viewer = window.__sl.viewer;
     const count = viewer.annotations.length;
-    const match = viewer.findManualAnnotation("validation-main-table", "Main table");
-    const sneaky = viewer.findManualAnnotation("some-other-id", "main TABLE");
-    const unrelated = viewer.findManualAnnotation("other", "Lamp");
-    const result = await viewer.annotateMultiViewObject({ objectId: "validation-main-table", label: "Main table", description: "", observations: [], peerDetections: [], captures: [], confirmedAtIso: "" });
+    const responseId = window.__demo.state().presentation.selectedObject.responseId;
+    const match = viewer.findManualAnnotation(responseId, "validation-main-table", "Main table");
+    const sneaky = viewer.findManualAnnotation(-1, "some-other-id", "main TABLE");
+    const unrelated = viewer.findManualAnnotation(-1, "other", "Lamp");
+    const result = await viewer.annotateMultiViewObject({ responseId, objectId: "validation-main-table", label: "Main table", description: "", observations: [], peerDetections: [], captures: [], confirmedAtIso: "" });
     return { match: Boolean(match), sneaky: Boolean(sneaky), unrelated: Boolean(unrelated), result, unchanged: viewer.annotations.length === count };
   });
   assert.equal(rerun.match && rerun.sneaky, true, "match by identity or by label");
@@ -495,7 +496,7 @@ try {
       manual: annotation?.manualBox,
       source: annotation?.sourceObjectId,
       cardButton: [...(annotation?.cardElement?.querySelectorAll("button") ?? [])].map((button) => button.textContent),
-      match: Boolean(window.__sl.viewer.findManualAnnotation("validation-main-table", "Main table")),
+      match: Boolean(window.__sl.viewer.findManualAnnotation(-1, "validation-main-table", "Main table")),
     };
   });
   assert.equal(restored.count, 1);

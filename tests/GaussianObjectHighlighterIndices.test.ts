@@ -91,6 +91,43 @@ describe("GaussianObjectHighlighter.selectIndices", () => {
     assert.equal(highlighter.getLabelForObject("a"), a1.labelId);
   });
 
+  test("a guarded replacement preserves membership, pose and peer precedence until commit", async () => {
+    const { highlighter } = await make();
+    const old = (await highlighter.selectIndices("chair", [1, 2]))!;
+    const peer = (await highlighter.selectIndices("peer", [2]))!;
+    const moved = new THREE.Matrix4().makeTranslation(1, 0, 0);
+    highlighter.setTransform("chair", moved);
+    const uploads = highlighter.mask.uploadSubmissions;
+    let current = true;
+    const pending = highlighter.selectIndices("chair", [4], { resetTransform: true, beforeCommit: () => current });
+    current = false;
+    assert.equal(await pending, null);
+    assert.equal(await highlighter.selectIndices("chair", [100], {
+      resetTransform: true,
+      beforeCommit: () => assert.fail("no valid indices"),
+    }), null);
+    await assert.rejects(highlighter.selectIndices("chair", [4], {
+      resetTransform: true,
+      beforeCommit: () => { throw new Error("placement failed"); },
+    }), /placement failed/);
+    assert.deepEqual(ids(highlighter.getIndexSelection("chair")!.selectedIds), [1, 2]);
+    assert.deepEqual(highlighter.getTransform("chair")!.elements, moved.elements);
+    assert.equal(highlighter.mask.getLabelAt(2), peer.labelId);
+    assert.equal(highlighter.mask.uploadSubmissions, uploads);
+    const replaced = await highlighter.selectIndices("chair", [4], {
+      resetTransform: true,
+      beforeCommit: (label, indices) => {
+        assert.equal(label, old.labelId);
+        assert.deepEqual(ids(indices), [4]);
+        return true;
+      },
+    });
+    assert.equal(replaced?.labelId, old.labelId);
+    assert.deepEqual(ids(highlighter.getIndexSelection("chair")!.selectedIds), [4]);
+    assert.deepEqual(highlighter.getTransform("chair")!.elements, new THREE.Matrix4().elements);
+    assert.equal(highlighter.mask.getLabelAt(2), peer.labelId);
+  });
+
   test("overlap: the most recent selection wins, and clearing it restores the other", async () => {
     const { highlighter } = await make();
     const a = (await highlighter.selectIndices("a", [1, 2, 3]))!;
