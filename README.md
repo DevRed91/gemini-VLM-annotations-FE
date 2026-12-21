@@ -236,7 +236,10 @@ npm run validate:registry
 npm run validate:search
 npm run validate:chat
 npm run validate:viewer-selection
+npm run validate:viewer-lifecycle
 ```
+
+The viewer lifecycle suite uses an isolated Chromium session, the bundled apartment scene and local annotation responses. It checks replacement of hand-edited boxes, failed detection reruns, switching transform controls, measurement after a mode change, restored tint coordinates, wireframe visibility and overlapping requests across world reloads.
 
 The Gaussian multi-object Phase 3 validator defaults to 20 real-scene selection samples and writes `docs/phase3-results.json`. For a shorter development check, `PHASE3_REPETITIONS=2 npm run validate:phase3` reduces only the timing sample count; it is not the acceptance run.
 

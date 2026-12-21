@@ -32,6 +32,10 @@ export interface GaussianObjectSelectionResult extends GaussianObjectSelectionSn
 }
 
 export interface DirectIndexSelectionOptions {
+  /** Check a pending placement at the point the serialized mask write runs. */
+  isCurrent?: () => boolean;
+  /** Reject empty or entirely invalid replacements instead of clearing the label. */
+  requireNonEmpty?: boolean;
   /**
    * World-space OBB to hand back when index lifting is unsupported (LOD / paged
    * splat). The caller draws the wireframe/tint; no mask label is written.
@@ -234,6 +238,7 @@ export class GaussianObjectHighlighter {
       else unique.add(id);
     }
     const cleanIndices = Uint32Array.from(unique).sort();
+    if (options.requireNonEmpty && cleanIndices.length === 0) return Promise.resolve(null);
 
     let labelId = this.labelByObjectId.get(objectId);
     if (labelId === undefined) {
@@ -247,7 +252,8 @@ export class GaussianObjectHighlighter {
     const worldGeneration = this.worldGeneration;
 
     return this.enqueue(() => {
-      if (!this.isIndexRequestCurrent(label, requestGeneration, worldGeneration)) return null;
+      if (!this.isIndexRequestCurrent(label, requestGeneration, worldGeneration) ||
+          (options.isCurrent && !options.isCurrent())) return null;
       const maskUpdate = this.mask.replaceLabel(label, cleanIndices);
       if (options.tinted !== undefined) this.mask.setLabelTinted(label, options.tinted);
       if (cleanIndices.length === 0) this.mask.clearLabelTransform(label);

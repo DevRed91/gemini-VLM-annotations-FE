@@ -6,6 +6,11 @@ import { assertNonLodSplat } from "./gaussianIndexSupport";
 const MASK_WIDTH = 4096;
 const PALETTE_SIZE = 256;
 
+/** Keep the viewer's Reset control and measurement guard in agreement. */
+export function isIdentityTransform(matrix: THREE.Matrix4): boolean {
+  return matrix.elements.every((value, i) => Math.abs(value - (i % 5 === 0 ? 1 : 0)) < 1e-6);
+}
+
 export type GaussianMaskColor = readonly [number, number, number];
 
 export interface GaussianMaskUpdate {
@@ -317,7 +322,7 @@ export class GaussianMaskManager {
 
   hasTransformedMembers(): boolean {
     for (const label of this.memberships.keys()) {
-      if (this.getLabelTransform(label).elements.some((value, i) => value !== (i % 5 === 0 ? 1 : 0))) return true;
+      if (!isIdentityTransform(this.getLabelTransform(label))) return true;
     }
     return false;
   }

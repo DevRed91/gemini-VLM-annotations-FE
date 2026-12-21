@@ -138,10 +138,10 @@ describe("PresentationPanel review list", () => {
   });
 
   test("a detection that matches a hand-edited box needs an explicit replace action", () => {
-    let confirmed = 0;
+    const confirmed: (string | undefined)[] = [];
     const panel = new PresentationPanel({
       capture() {}, sendToGemini() {}, closeReview() {}, openReview() {}, selectObject() {},
-      continueWithSelectedObject() { confirmed++; },
+      continueWithSelectedObject(id) { confirmed.push(id); },
     });
     const root = panel.root as unknown as FakeEl;
     const button = () => descendants(root).find((node) => node.className === "pres__continue")!;
@@ -149,14 +149,17 @@ describe("PresentationPanel review list", () => {
     panel.render(model({ selectedObjectId: "a" }));
     assert.equal(button().textContent, "Continue with Selected Object");
 
-    panel.render(model({ selectedObjectId: "a", selectionReplacesManual: true }));
+    panel.render(model({ selectedObjectId: "a", manualAnnotationId: "annotation-7" }));
     assert.equal(button().textContent, "Replace manual box with detection", "the label names the destructive action");
     assert.ok(descendants(root).some((node) => /corrected by hand/.test(node.textContent)), "explains why nothing was replaced automatically");
-    assert.equal(confirmed, 0, "rendering alone never confirms a replacement");
+    assert.equal(confirmed.length, 0, "rendering alone never confirms a replacement");
     button().click();
-    assert.equal(confirmed, 1);
+    assert.deepEqual(confirmed, ["annotation-7"]);
+    panel.render(model({ selectedObjectId: "a", manualAnnotationId: "annotation-8" }));
+    button().click();
+    assert.deepEqual(confirmed, ["annotation-7", "annotation-8"]);
 
-    panel.render(model({ selectedObjectId: "a", selectionReplacesManual: true, selectionConfirmed: true }));
+    panel.render(model({ selectedObjectId: "a", manualAnnotationId: "annotation-7", selectionConfirmed: true }));
     assert.equal(button().textContent, "Selection confirmed");
   });
 

@@ -24,6 +24,29 @@ function assertLabelMatrix(highlighter: { mask: { transformTexture: THREE.DataTe
 }
 
 describe("GaussianObjectHighlighter.selectIndices", () => {
+  test("cancelled or empty reruns leave membership, peer priority and pose untouched", async () => {
+    const { highlighter } = await make();
+    await highlighter.selectIndices("cabinet", [1, 2]);
+    const peer = (await highlighter.selectIndices("peer", [2]))!;
+    const pose = new THREE.Matrix4().makeTranslation(1, 0, 0);
+    highlighter.setTransform("cabinet", pose);
+    highlighter.setHighlightVisible("cabinet", false);
+    const uploads = highlighter.mask.uploadSubmissions;
+    let current = true;
+    const pending = highlighter.selectIndices("cabinet", [3], { isCurrent: () => current });
+    current = false;
+    assert.equal(await pending, null);
+    for (const indices of [[], [-1, 100]]) {
+      assert.equal(await highlighter.selectIndices("cabinet", indices, { requireNonEmpty: true }), null);
+    }
+    assert.equal(highlighter.mask.uploadSubmissions, uploads);
+    assert.equal(highlighter.mask.getLabelAt(2), peer.labelId);
+    assert.deepEqual(ids(highlighter.getIndexSelection("cabinet")!.selectedIds), [1, 2]);
+    assert.deepEqual(highlighter.getTransform("cabinet"), pose);
+    assert.equal(highlighter.isHighlightVisible("cabinet"), false);
+    highlighter.dispose();
+  });
+
   test("highlight toggle preserves membership, tint, transforms and other labels", async () => {
     const { highlighter } = await make();
     const a = (await highlighter.selectIndices("chair", [1, 2], { tinted: false }))!;

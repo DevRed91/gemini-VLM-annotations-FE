@@ -30,6 +30,21 @@ function assertLabelMatrix(data: Float32Array, label: number, matrix: THREE.Matr
 }
 
 describe("Gaussian mask rigid transforms", () => {
+  test("measurement ignores round-off from pivot inversion but detects real motion", async () => {
+    const highlighter = await makeHighlighter();
+    await highlighter.selectIndices("chair", [1, 2]);
+    const delta = new THREE.Matrix4().makeRotationY(3e-18).setPosition(4.44e-16, 0, 0);
+    highlighter.setTransform("chair", delta);
+    assert.equal(highlighter.mask.hasTransformedMembers(), false);
+    for (const motion of [delta.setPosition(0.001, 0, 0), new THREE.Matrix4().makeRotationY(0.001)]) {
+      highlighter.setTransform("chair", motion);
+      assert.equal(highlighter.mask.hasTransformedMembers(), true);
+    }
+    highlighter.resetTransform("chair");
+    assert.equal(highlighter.mask.hasTransformedMembers(), false);
+    highlighter.dispose();
+  });
+
   test("encodes Matrix4 columns in the 256 by 4 RGBA32F transform texture", async () => {
     const highlighter = await makeHighlighter();
     const texture = highlighter.mask.transformTexture;

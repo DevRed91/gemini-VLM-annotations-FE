@@ -62,7 +62,7 @@ import type { SampleCellProbe } from "./diagnostics/records";
 import type { NormalizedBox } from "./diagnostics/types";
 import { GaussianObjectHighlighter } from "./utils/gaussianObjectHighlighter";
 import { liftCluster } from "./utils/clusterLifter";
-import { defaultGaussianMaskColor } from "./utils/gaussianMaskManager";
+import { defaultGaussianMaskColor, isIdentityTransform } from "./utils/gaussianMaskManager";
 import { isNonLodSplat } from "./utils/gaussianIndexSupport";
 import { dispatchGeminiInference, isDemoInferenceSuppressed } from "./utils/inferenceSuppression";
 import type { SelectedMultiViewObject } from "./demo/multiViewDetection.ts";
@@ -86,7 +86,7 @@ const API_BASE_URL =
   "/api";
 const BYPASS_TUNNEL_REMINDER =
   (import.meta.env.VITE_BYPASS_TUNNEL_REMINDER as string | undefined) === "true";
-// Experimental Gaussian tinting is opt-in; annotation pins stay visible while OBB wireframes are hidden.
+// Gaussian tinting is opt-in, independent of the annotation pins and wireframes.
 const ENABLE_GAUSSIAN_HIGHLIGHTING =
   (import.meta.env.VITE_ENABLE_GAUSSIAN_HIGHLIGHTING as string | undefined) === "true";
 
@@ -247,6 +247,7 @@ export class SplatViewer {
     import.meta.env.DEV,
   );
   private annotationLoadingEl: HTMLElement | null = null;
+  private pendingAnnotationRequests = 0;
   private objectHighlighter: GaussianObjectHighlighter | null = null;
   private activeTransformAnnotation: ViewerAnnotation | null = null;
   private selectedTransformAnnotation: ViewerAnnotation | null = null;
@@ -256,6 +257,7 @@ export class SplatViewer {
   private brushSession: SubtractBrushSession | null = null;
   private brushAnnotation: ViewerAnnotation | null = null;
   private boxEditAnnotation: ViewerAnnotation | null = null;
+  private boxEditHelperWasVisible = false;
   private boxEditApplying = false;
   /**
    * Saved Front/Side/Top captures the draft box is projected into while editing.
@@ -671,6 +673,8 @@ export class SplatViewer {
   }
 
   private clearWorldResources(): void {
+    this.pendingAnnotationRequests = 0;
+    this.setAnnotationLoading(false);
     this.surfaceMeasurement?.clearWorld();
     if (import.meta.env.DEV) diagnosticSession.onSceneChange();
     if (this.boxEditAnnotation) this.endBoxEdit(this.boxEditAnnotation, { reopen: false });
@@ -756,7 +760,6 @@ export class SplatViewer {
       const selected = this.chatAnnotationSelection.has(annotation.apartmentId);
       annotation.element.classList.toggle("annotation-container--chat-selected", selected);
       if (!annotation.helper) continue;
-      annotation.helper.visible = selected;
 
       if (!annotation.helperBaseColor) {
         const material = annotation.helper.material as LineMaterial;
@@ -868,17 +871,26 @@ export class SplatViewer {
   public async annotateMultiViewObject(
     selected: SelectedMultiViewObject,
     isCurrent: () => boolean = () => true,
-    options: { replaceManual?: boolean } = {},
+    options: { replaceManual?: boolean; replaceManualId?: string } = {},
   ): Promise<ViewerAnnotation | null> {
-    // A hand-corrected box is only ever replaced by an explicit request.
-    if (this.findManualAnnotation(selected.objectId, selected.label) && !options.replaceManual) return null;
+    // Pin the single target before any awaits. Label-only matches need the
+    // specific annotation ID shown in the review panel.
+    const target = () => this.replacementTarget(selected.objectId, selected.label);
+    const previous = target();
+    const wasManual = previous?.manualBox;
+    if (options.replaceManualId !== undefined) {
+      if (!wasManual || previous?.apartmentId !== options.replaceManualId) return null;
+    } else if (wasManual && !(options.replaceManual && previous.sourceObjectId === selected.objectId)) {
+      return null;
+    }
     const splat = this.currentSplat;
     const generation = this.worldGeneration;
     const diagnosticToken = diagnosticSession.begin();
     const inspectedIds = import.meta.env.DEV ? diagnosticToken.ids : [];
-    const current = () => isCurrent() && generation === this.worldGeneration && splat !== null &&
-      splat === this.currentSplat && this.splatLoaded;
-    if (!splat || !this.splatLoaded || !current()) return null;
+    const sameTarget = () => generation === this.worldGeneration && splat !== null &&
+      splat === this.currentSplat && this.splatLoaded && target() === previous && previous?.manualBox === wasManual;
+    const current = () => isCurrent() && sameTarget();
+    if (!splat || !current()) return null;
 
     // These paths stay dynamically imported so the dev-only multi-view
     // implementation does not join the production annotation bundle.
@@ -903,15 +915,46 @@ export class SplatViewer {
     const finiteSize = fitted && [fitted.size.x, fitted.size.y, fitted.size.z].every(Number.isFinite);
     const usableObb = Boolean(fitted && finiteSize && fitted.size.x > 1e-4 && fitted.size.y > 1e-4 && fitted.size.z > 1e-4);
     const selectionKey = `multi-view:${selected.objectId}`;
-    const highlighter = this.objectHighlighter;
-    const previousLabel = highlighter?.getLabelForObject(selectionKey);
-    if (highlighter && previousLabel !== undefined) {
-      await highlighter.clear(previousLabel);
-      if (!current()) return null;
+    let anchor: THREE.Vector3 | undefined;
+    let worldObb: OBB | undefined;
+    let localObb: OBB | undefined;
+    if (usableObb) {
+      worldObb = new OBB(fitted!);
+      localObb = obbWorldToLocal(worldObb, splat);
+      anchor = obbTopSurfaceCenter(worldObb);
+    } else if (lift.surfacePoints.length > 0) {
+      anchor = lift.surfacePoints.reduce<THREE.Vector3>(
+        (centre, point) => centre.add(new THREE.Vector3(point.x, point.y, point.z)),
+        new THREE.Vector3(),
+      ).multiplyScalar(1 / lift.surfacePoints.length);
+      if (![anchor.x, anchor.y, anchor.z].every(Number.isFinite)) anchor = undefined;
     }
-    const multiViewHighlight = usableObb && lift.indices.length > 0
-      ? await this.highlightMultiViewSelection(splat, selectionKey, lift.indices, current)
-      : null;
+
+    // A replacement must resolve a new, usable selection before it can
+    // displace an existing one. First placements can still use a pin fallback.
+    const canLift = usableObb && lift.indices.length > 0 && isNonLodSplat(splat);
+    let multiViewHighlight: { owner: GaussianObjectHighlighter; labelId: number } | null = null;
+    if (canLift) {
+      if (!this.objectHighlighter) {
+        const created = await GaussianObjectHighlighter.create(splat, { tinted: ENABLE_GAUSSIAN_HIGHLIGHTING });
+        if (!current() || this.objectHighlighter) created.dispose();
+        else this.objectHighlighter = created;
+      }
+      const owner = this.objectHighlighter;
+      if (!owner || !current()) return null;
+      const update = await owner.selectIndices(selectionKey, lift.indices, {
+        tinted: ENABLE_GAUSSIAN_HIGHLIGHTING,
+        requireNonEmpty: true,
+        isCurrent: current,
+      });
+      // The queued write is the commit point. Once accepted, finish the
+      // matching annotation even if the caller stops waiting for the result.
+      if (update && sameTarget()) {
+        owner.resetTransform(selectionKey);
+        owner.setHighlightVisible(selectionKey, true);
+        multiViewHighlight = { owner, labelId: update.labelId };
+      }
+    }
 
     const splatTraces = lift.diagnostics.splatTraces;
     if (import.meta.env.DEV && diagnosticSession.isCurrent(diagnosticToken) && inspectedIds.length > 0 && splatTraces) {
@@ -961,23 +1004,8 @@ export class SplatViewer {
       }, (error) => console.warn("Gaussian diagnostics capture failed", error));
     }
 
-    let anchor: THREE.Vector3;
-    let worldObb: OBB | undefined;
-    let localObb: OBB | undefined;
-    if (usableObb) {
-      worldObb = new OBB(fitted!);
-      localObb = obbWorldToLocal(worldObb, splat);
-      anchor = obbTopSurfaceCenter(worldObb);
-    } else {
-      if (lift.surfacePoints.length === 0) return null;
-      anchor = lift.surfacePoints.reduce<THREE.Vector3>(
-        (centre, point) => centre.add(new THREE.Vector3(point.x, point.y, point.z)),
-        new THREE.Vector3(),
-      ).multiplyScalar(1 / lift.surfacePoints.length);
-      if (![anchor.x, anchor.y, anchor.z].every(Number.isFinite)) return null;
-    }
-
-    if (!current()) return null;
+    if (!anchor) return null;
+    if (!multiViewHighlight && (previous || canLift || !current())) return null;
     const annotation = this.createAnnotationElement(anchor, selected.label, {
       description: selected.description,
       ...(worldObb && localObb ? { dimensions: {
@@ -996,68 +1024,32 @@ export class SplatViewer {
       suppressHighlight: true,
     });
 
-    // Replace the previous annotation for this Gemini identity without clearing
-    // the label just written by selectIndices under the same stable key.
-    const duplicates = this.annotations.filter((entry) => entry !== annotation && (
-      entry.sourceObjectId === selected.objectId ||
-      (options.replaceManual && this.matchesManualAnnotation(entry, selected.objectId, selected.label))
-    ));
-    for (const duplicate of duplicates) {
-      const index = this.annotations.indexOf(duplicate);
-      if (index >= 0) this.annotations.splice(index, 1);
-      this.removeAnnotationVisual(duplicate);
+    if (previous) {
+      // An exact rerun reuses the label we just wrote. A confirmed match
+      // with a changed detection ID must also retire the old mask.
+      if (previous.selectionOwner === annotation.selectionOwner && previous.selectionId === annotation.selectionId) {
+        this.annotations.splice(this.annotations.indexOf(previous), 1);
+        this.removeAnnotationVisual(previous);
+      } else {
+        await this.removeAnnotation(previous);
+      }
     }
     return annotation;
   }
 
-  /** The hand-edited annotation a detection would collide with: same detection identity, or same label. */
+  private replacementTarget(objectId: string, label: string): ViewerAnnotation | undefined {
+    const exact = this.annotations.find((entry) => entry.sourceObjectId === objectId);
+    if (exact) return exact;
+    const normalized = label.trim().toLowerCase();
+    if (!normalized) return undefined;
+    const candidates = this.annotations.filter((entry) =>
+      entry.manualBox && entry.label?.trim().toLowerCase() === normalized);
+    return candidates.length === 1 ? candidates[0] : undefined;
+  }
+
   public findManualAnnotation(objectId: string, label: string): ViewerAnnotation | null {
-    return this.annotations.find((entry) => this.matchesManualAnnotation(entry, objectId, label)) ?? null;
-  }
-
-  private matchesManualAnnotation(entry: ViewerAnnotation, objectId: string, label: string): boolean {
-    if (!entry.manualBox || entry.worldGeneration !== this.worldGeneration) return false;
-    if (entry.sourceObjectId === objectId) return true;
-    const normalize = (value: string | undefined) => (value ?? "").trim().toLowerCase();
-    return normalize(entry.label) !== "" && normalize(entry.label) === normalize(label);
-  }
-
-  private async highlightMultiViewSelection(
-    splat: SplatMesh,
-    selectionKey: string,
-    indices: Uint32Array | readonly number[],
-    current: () => boolean,
-  ): Promise<{ owner: GaussianObjectHighlighter; labelId: number } | null> {
-    let owner = this.objectHighlighter;
-    if (!owner) {
-      if (!isNonLodSplat(splat)) return null;
-      owner = await GaussianObjectHighlighter.create(splat, {
-        tinted: ENABLE_GAUSSIAN_HIGHLIGHTING,
-      });
-      if (!current()) {
-        owner.dispose();
-        return null;
-      }
-      this.objectHighlighter = owner;
-    }
-
-    const previousSelection = owner.getIndexSelection(selectionKey)?.selectedIds;
-    owner.resetTransform(selectionKey);
-    const maskUpdate = await owner.selectIndices(selectionKey, indices, {
-      tinted: ENABLE_GAUSSIAN_HIGHLIGHTING,
-    });
-    if (!maskUpdate) return null;
-    if (!current()) {
-      const active = owner.getIndexSelection(selectionKey)?.selectedIds;
-      const stillOurs = active && active.length === indices.length && active.every((index, i) => index === indices[i]);
-      if (stillOurs) {
-        if (previousSelection) await owner.selectIndices(selectionKey, previousSelection);
-        else await owner.clear(maskUpdate.labelId);
-      }
-      return null;
-    }
-    if (maskUpdate.acceptedCount === 0) return null;
-    return { owner, labelId: maskUpdate.labelId };
+    const target = this.replacementTarget(objectId, label);
+    return target?.manualBox ? target : null;
   }
 
   // Create a simple UI helper function
@@ -1300,9 +1292,10 @@ export class SplatViewer {
           this.stopAnnotationTransform(annotation);
           return;
         }
-        if (this.activeTransformAnnotation && this.activeTransformAnnotation !== annotation) {
-          this.stopAnnotationTransform(this.activeTransformAnnotation);
-          this.activeTransformAnnotation.pill?.hide();
+        const previous = this.activeTransformAnnotation;
+        if (previous && previous !== annotation) {
+          this.stopAnnotationTransform(previous);
+          previous.pill?.hide();
         }
         this.selectedTransformAnnotation = annotation;
         this.showAnnotationPill(annotation);
@@ -1741,6 +1734,7 @@ export class SplatViewer {
     if (this.selectedTransformAnnotation === annotation) this.selectedTransformAnnotation = null;
     if (annotation.cardElement) annotation.cardElement.style.display = "none";
     // The draft replaces the stored wireframe while editing.
+    this.boxEditHelperWasVisible = annotation.helper?.visible ?? false;
     if (annotation.helper) annotation.helper.visible = false;
 
     let selection: SelectionCenters | null = null;
@@ -1834,7 +1828,7 @@ export class SplatViewer {
     this.boxEditAnnotation = null;
     this.boxEditApplying = false;
     session?.dispose();
-    this.updateChatSelectionVisuals();
+    if (annotation.helper) annotation.helper.visible = this.boxEditHelperWasVisible;
     if (!options.reopen || !this.annotations.includes(annotation) || annotation.worldGeneration !== this.worldGeneration) return;
     if (annotation.pill) {
       this.selectedTransformAnnotation = annotation;
@@ -1932,6 +1926,7 @@ export class SplatViewer {
     helper.geometry = wide;
     helper.position.copy(local.position);
     helper.quaternion.copy(local.quaternion);
+    annotation.fallbackTint?.setHovered(local);
   }
 
   private attachAnnotationTransform(annotation: ViewerAnnotation): void {
@@ -1977,12 +1972,10 @@ export class SplatViewer {
       const worldDelta = pivot.matrixWorld.clone().multiply(annotation.initialPivotMatrixInverse!);
       splat.updateWorldMatrix(true, false);
       const localDelta = splat.matrixWorld.clone().invert().multiply(worldDelta).multiply(splat.matrixWorld);
-      owner.setTransform(objectId, localDelta);
-      this.syncAnnotationObb(annotation, transformObb(initialObb, worldDelta), splat);
-      const identity = new THREE.Matrix4().elements;
-      annotation.transformDirty = !worldDelta.elements.every(
-        (value, index) => Math.abs(value - identity[index]) < 1e-6,
-      );
+      annotation.transformDirty = !isIdentityTransform(worldDelta);
+      if (annotation.transformDirty) owner.setTransform(objectId, localDelta);
+      else owner.resetTransform(objectId);
+      this.syncAnnotationObb(annotation, annotation.transformDirty ? transformObb(initialObb, worldDelta) : initialObb, splat);
       annotation.pill?.setDirty(annotation.transformDirty);
     };
     const commitTransform = () => this.updateSpatialObjectForAnnotation(annotation);
@@ -2610,6 +2603,8 @@ export class SplatViewer {
   ): Promise<void> {
     // Identity of this request: its snapshot's world, not whatever is live later.
     const generation = binding.snapshot.worldGeneration;
+    if (generation !== this.worldGeneration) return;
+    this.pendingAnnotationRequests++;
     try {
       this.setAnnotationLoading(true);
       this.annotationDiagnostics?.beginRequest("click", generation);
@@ -2630,6 +2625,7 @@ export class SplatViewer {
 
       if (!response.ok) throw new Error("Server error");
       const data = await response.json();
+      if (generation !== this.worldGeneration) return;
       this.annotationDiagnostics?.recordResponse(data);
       const detections: AnnotationDetection[] = Array.isArray(data)
         ? data
@@ -2648,8 +2644,11 @@ export class SplatViewer {
     } catch (err) {
       if (generation === this.worldGeneration) console.error("Museum Mode Error:", err);
     } finally {
-      this.annotationDiagnostics?.closeRequest();
-      if (generation === this.worldGeneration) this.setAnnotationLoading(false);
+      if (generation === this.worldGeneration) {
+        this.annotationDiagnostics?.closeRequest();
+        this.pendingAnnotationRequests--;
+        this.setAnnotationLoading(this.pendingAnnotationRequests > 0);
+      }
     }
   }
 }

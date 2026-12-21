@@ -78,7 +78,7 @@ export interface DemoHost {
   annotateMultiViewObject(
     selected: SelectedMultiViewObject,
     isCurrent?: () => boolean,
-    options?: { replaceManual?: boolean },
+    options?: { replaceManualId?: string },
   ): Promise<{ apartmentId: string } | null>;
   /** A hand-edited annotation that a detection with this identity or label would replace. */
   findManualAnnotation?(objectId: string, label: string): { apartmentId: string } | null;
@@ -322,7 +322,7 @@ export class DemoController {
         capture: (slot) => void this.capturePresentationSlot(slot),
         sendToGemini: () => void this.sendPresentationCapturesToGemini(),
         selectObject: (id) => this.selectMultiViewObject(id),
-        continueWithSelectedObject: () => this.confirmMultiViewSelection(),
+        continueWithSelectedObject: (id) => this.confirmMultiViewSelection(id),
         closeReview: () => { this.multiViewWorkflow.closeReview(); this.syncPresentation(); },
         openReview: () => { this.multiViewWorkflow.openReview(); this.syncPresentation(); },
       });
@@ -431,7 +431,7 @@ export class DemoController {
       captures: this.presentationStore.slots(),
       ...workflowState,
       selectionPlacing: this.multiViewPlacementPending,
-      selectionReplacesManual: Boolean(highlighted && this.host.findManualAnnotation?.(highlighted.id, highlighted.label)),
+      manualAnnotationId: highlighted && this.host.findManualAnnotation?.(highlighted.id, highlighted.label)?.apartmentId,
     });
   }
 
@@ -477,7 +477,7 @@ export class DemoController {
     this.syncPresentation();
   }
 
-  private async confirmMultiViewSelection(): Promise<void> {
+  private async confirmMultiViewSelection(replaceManualId?: string): Promise<void> {
     if (this.multiViewPlacementPending || this.disposed) return;
     const selected = this.multiViewWorkflow.confirm(this.presentationStore.slots());
     if (!selected) return;
@@ -497,10 +497,8 @@ export class DemoController {
     this.syncPresentation();
     try {
       if (!isCurrent()) return;
-      // Reaching this point means the presenter pressed the explicit "Replace manual box
-      // with detection" action; a hand-corrected box is never overwritten any other way.
-      const replaceManual = Boolean(this.host.findManualAnnotation?.(selected.objectId, selected.label));
-      const annotation = await this.host.annotateMultiViewObject(selected, isCurrent, { replaceManual });
+      // The rendered action owns the confirmation, even if the scene changed since render.
+      const annotation = await this.host.annotateMultiViewObject(selected, isCurrent, { replaceManualId });
       if (!isCurrent()) {
         if (placementId === this.multiViewPlacementSequence) {
           this.multiViewWorkflow.cancelConfirmation();

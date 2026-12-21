@@ -167,12 +167,14 @@ export class HoverTint {
     if (this.disposed) return;
     const obb = this.current;
     if (!obb) return;
+    // The shader tests box-local points. A splat-local box already shares
+    // the source frame, but still has its own translation and orientation.
+    this._boxInv.copy(obb.getWorldMatrix()).invert();
     if (this.space === "world") {
       this.splat.updateWorldMatrix(true, false);
-      this._boxInv.copy(obb.getWorldMatrix()).invert();
       this._m.multiplyMatrices(this._boxInv, this.splat.matrixWorld);
     } else {
-      this._m.identity();
+      this._m.copy(this._boxInv);
     }
     this.splatToBox.value.copy(this._m);
     this.halfExtents.value.copy(obb.halfExtents);
