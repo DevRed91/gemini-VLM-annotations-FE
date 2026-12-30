@@ -280,6 +280,7 @@ export class SplatViewer {
   private chatController: ChatController | null = null;
   private readonly chatAnnotationSelection = new ChatAnnotationSelection();
   private cameraOrientTarget: THREE.Quaternion | null = null;
+  private distanceMeasurement: import("./measurement/DistanceMeasurement.ts").DistanceMeasurement | null = null;
   private surfaceMeasurement: SurfaceMeasurement | null = null;
   private measurementViewLocked = false;
   private readonly disposedSplats = new WeakSet<SplatMesh>();
@@ -379,7 +380,7 @@ export class SplatViewer {
   private setupEventListeners() {
     window.addEventListener("resize", () => this.onWindowResize());
     window.addEventListener("keydown", (event) => {
-      if (this.brushSession || this.surfaceMeasurement?.active) return;
+      if (this.brushSession || this.distanceMeasurement?.active || this.surfaceMeasurement?.active) return;
       if (event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
       const target = event.target;
       const typing = target instanceof HTMLElement &&
@@ -439,7 +440,7 @@ export class SplatViewer {
   private setupClickInteraction() {
     this.renderer.domElement.addEventListener("click", (e) => {
       // Only trigger if a specific tool is active (optional)
-      if (!this.isSelecting || this.boxEditSession || this.brushSession || this.surfaceMeasurement?.active) return;
+      if (!this.isSelecting || this.boxEditSession || this.brushSession || this.distanceMeasurement?.active || this.surfaceMeasurement?.active) return;
 
       const rect = this.renderer.domElement.getBoundingClientRect();
       const x = (e.clientX - rect.left) / rect.width;
@@ -490,7 +491,7 @@ export class SplatViewer {
     const btn = document.getElementById("annotationToolButton");
     if (btn) {
       btn.addEventListener("click", () => {
-        if (this.surfaceMeasurement?.active) return;
+        if (this.distanceMeasurement?.active || this.surfaceMeasurement?.active) return;
         btn.classList.toggle("active");
         // FIX: Toggle the state
         this.isSelecting = btn.classList.contains("active");
@@ -675,6 +676,7 @@ export class SplatViewer {
   private clearWorldResources(): void {
     this.pendingAnnotationRequests = 0;
     this.setAnnotationLoading(false);
+    this.distanceMeasurement?.clearWorld();
     this.surfaceMeasurement?.clearWorld();
     if (import.meta.env.DEV) diagnosticSession.onSceneChange();
     if (this.boxEditAnnotation) this.endBoxEdit(this.boxEditAnnotation, { reopen: false });
@@ -1282,7 +1284,7 @@ export class SplatViewer {
     }
     const toggleCard = (event: MouseEvent) => {
       event.stopPropagation();
-      if (this.brushSession || this.surfaceMeasurement?.active) return;
+      if (this.brushSession || this.distanceMeasurement?.active || this.surfaceMeasurement?.active) return;
       if (canMove) {
         const pill = annotation.pill;
         if (!pill) return;
@@ -1402,7 +1404,7 @@ export class SplatViewer {
 
   /** Start a non-destructive draft over the active label's committed, effective centers. */
   public beginSubtractBrush(annotation: ViewerAnnotation): boolean {
-    if (this.surfaceMeasurement?.active) return false;
+    if (this.distanceMeasurement?.active || this.surfaceMeasurement?.active) return false;
     const splat = this.currentSplat;
     const owner = annotation.selectionOwner;
     const objectId = annotation.transformObjectId;
@@ -1514,7 +1516,7 @@ export class SplatViewer {
   }
 
   public beginAddBrush(annotation: ViewerAnnotation): boolean {
-    if (this.surfaceMeasurement?.active) return false;
+    if (this.distanceMeasurement?.active || this.surfaceMeasurement?.active) return false;
     const splat = this.currentSplat;
     const owner = annotation.selectionOwner;
     const objectId = annotation.transformObjectId;
@@ -1723,7 +1725,7 @@ export class SplatViewer {
    * gated behind Reset pose inside the session.
    */
   public beginBoxEdit(annotation: ViewerAnnotation): boolean {
-    if (this.brushSession || this.surfaceMeasurement?.active) return false;
+    if (this.brushSession || this.distanceMeasurement?.active || this.surfaceMeasurement?.active) return false;
     const splat = this.currentSplat;
     const obb = annotation.worldObb;
     if (!splat || !obb || annotation.worldGeneration !== this.worldGeneration || !this.annotations.includes(annotation)) return false;
@@ -1930,7 +1932,7 @@ export class SplatViewer {
   }
 
   private attachAnnotationTransform(annotation: ViewerAnnotation): void {
-    if (this.surfaceMeasurement?.active) return;
+    if (this.distanceMeasurement?.active || this.surfaceMeasurement?.active) return;
     const splat = this.currentSplat;
     const initialObb = annotation.initialObb;
     const currentObb = annotation.currentObb;
@@ -2014,7 +2016,7 @@ export class SplatViewer {
   }
 
   private setAnnotationTransformMode(annotation: ViewerAnnotation, mode: TransformGizmoMode): void {
-    if (this.surfaceMeasurement?.active) return;
+    if (this.distanceMeasurement?.active || this.surfaceMeasurement?.active) return;
     annotation.transformMode = mode;
     if (!mode) {
       annotation.transformControls?.detach();
@@ -2036,7 +2038,7 @@ export class SplatViewer {
   }
 
   private resetAnnotationTransform(annotation: ViewerAnnotation): void {
-    if (this.surfaceMeasurement?.active) return;
+    if (this.distanceMeasurement?.active || this.surfaceMeasurement?.active) return;
     if (!annotation.initialObb || !annotation.selectionOwner || !annotation.transformObjectId) return;
     const isSelected = this.selectedTransformAnnotation === annotation;
     const wasMode = annotation.transformMode;
@@ -2450,6 +2452,24 @@ export class SplatViewer {
     };
   }
 
+  public installDistanceMeasurement(create: typeof import("./measurement/DistanceMeasurement.ts").DistanceMeasurement): void {
+    this.distanceMeasurement = new create({
+      camera: this.camera,
+      canvas: this.renderer.domElement,
+      scene: this.scene,
+      pick: (x, y) => {
+        const binding = this.captureBoundSnapshot();
+        return snapshotSplatRay(binding, this.liveWorldState(), x, y).intersection?.point ?? null;
+      },
+      acquire: () => {
+        if (!this.splatLoaded || this.boxEditSession || this.brushSession || this.activeTransformAnnotation || this.surfaceMeasurement?.active) return false;
+        this.isSelecting = false;
+        document.getElementById("annotationToolButton")?.classList.remove("active");
+        return true;
+      },
+    });
+  }
+
   public installSurfaceMeasurement(create: (host: SurfaceMeasurementHost) => SurfaceMeasurement): void {
     if (!import.meta.env.DEV || this.surfaceMeasurement) return;
     this.surfaceMeasurement = create({
@@ -2662,9 +2682,10 @@ export async function loadWorld(url: string) {
 }
 
 // Initial load
-const initialURL = "/Apartment.sog";
+// const initialURL = "/Apartment.sog";
 // const initialURL = "/office_space.sog";
 // const initialURL = "/BiltmoreGaussianSplat.sog";
+const initialURL = "/studio-apartment.ply";
 void loadWorld(initialURL).catch((error) => console.error("Initial world load failed:", error));
 
 // DEV-only deterministic detection seam; no Gemini request is made by inject().
@@ -2795,3 +2816,5 @@ if (import.meta.env.DEV && new URLSearchParams(window.location.search).get("seg"
 if (import.meta.env.DEV && new URLSearchParams(window.location.search).get("wallMeasure") === "1") {
   void import("./measurement/bootstrap.ts").then((module) => module.installSurfaceMeasurement(viewer));
 }
+
+void import("./measurement/DistanceMeasurement.ts").then(({ DistanceMeasurement }) => viewer.installDistanceMeasurement(DistanceMeasurement));
