@@ -1,5 +1,5 @@
 /**
- * Structured semantic metadata returned during annotation.
+ * Structured semantic metadata entered by the user or returned by detection.
  *
  * The parser is deliberately strict about shape and values, but tolerant about
  * optional fields and unknown top-level fields. An invalid or unsupported
@@ -16,7 +16,7 @@ export interface AnnotationMetadata {
   readonly attributes: Readonly<Record<string, string | number | boolean>>;
   readonly synonyms?: readonly string[];
   readonly provenance?: {
-    readonly source: "gemini";
+    readonly source: "gemini" | "manual";
     readonly confidence?: number;
   };
 }
@@ -42,11 +42,11 @@ const UNKNOWN_VALUES = new Set([
   "none",
 ]);
 
-function normalizeText(value: unknown): string | undefined {
+function normalizeText(value: unknown, manual = false): string | undefined {
   if (typeof value !== "string") return undefined;
   const normalized = value.trim();
   if (!normalized || normalized.length > MAX_TEXT_LENGTH) return undefined;
-  if (UNKNOWN_VALUES.has(normalized.toLowerCase())) return undefined;
+  if (!manual && UNKNOWN_VALUES.has(normalized.toLowerCase())) return undefined;
   return normalized;
 }
 
@@ -54,7 +54,7 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
-function normalizeAttributes(value: unknown): AnnotationMetadata["attributes"] | undefined {
+function normalizeAttributes(value: unknown, manual: boolean): AnnotationMetadata["attributes"] | undefined {
   if (value === undefined) return Object.freeze({});
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
 
@@ -69,7 +69,7 @@ function normalizeAttributes(value: unknown): AnnotationMetadata["attributes"] |
       continue;
     }
     if (typeof rawValue !== "string") continue;
-    const normalized = normalizeText(rawValue);
+    const normalized = normalizeText(rawValue, manual);
     if (normalized !== undefined) attributes[key] = normalized;
   }
   return Object.freeze(attributes);
@@ -92,24 +92,24 @@ function normalizeProvenance(value: unknown): AnnotationMetadata["provenance"] |
   if (value === undefined) return { source: "gemini" };
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
 
-  const source = (value as { source?: unknown }).source;
-  if (source !== undefined && source !== "gemini") return undefined;
+  const { source = "gemini" } = value as { source?: unknown };
+  if (source !== "gemini" && source !== "manual") return undefined;
   const confidence = (value as { confidence?: unknown }).confidence;
-  if (confidence !== undefined && (!isFiniteNumber(confidence) || confidence < 0 || confidence > 1)) {
+  if (confidence !== undefined && (source === "manual" || !isFiniteNumber(confidence) || confidence < 0 || confidence > 1)) {
     return undefined;
   }
   return Object.freeze({
-    source: "gemini",
+    source,
     ...(confidence === undefined ? {} : { confidence }),
   });
 }
 
 /**
- * Accepts a Gemini `metadata` object and returns an isolated, frozen copy.
+ * Accepts a metadata object and returns an isolated, frozen copy.
  * Returns `undefined` for missing or malformed metadata; callers should retain
  * the legacy label/description behavior in that case.
  */
-export function parseAnnotationMetadata(input: AnnotationMetadataInput): AnnotationMetadata | undefined {
+export function parseAnnotationMetadata(input: AnnotationMetadataInput, allowManual = false): AnnotationMetadata | undefined {
   if (input === undefined || input === null) return undefined;
   if (!input || typeof input !== "object" || Array.isArray(input)) return undefined;
 
@@ -132,14 +132,16 @@ export function parseAnnotationMetadata(input: AnnotationMetadataInput): Annotat
     return undefined;
   }
 
-  const category = normalizeText(raw.category);
-  const description = normalizeText(raw.description);
-  const attributes = normalizeAttributes(raw.attributes);
-  const synonyms = normalizeSynonyms(raw.synonyms);
   const provenance = normalizeProvenance(raw.provenance);
+  const manual = provenance?.source === "manual";
+  if (manual && !allowManual) return undefined;
+  const category = normalizeText(raw.category, manual);
+  const description = normalizeText(raw.description, manual);
+  const attributes = normalizeAttributes(raw.attributes, manual);
+  const synonyms = normalizeSynonyms(raw.synonyms);
   if (attributes === undefined || provenance === undefined) return undefined;
   if (
-    category === undefined &&
+    !manual && category === undefined &&
     description === undefined &&
     Object.keys(attributes).length === 0 &&
     (synonyms === undefined || synonyms.length === 0)
@@ -159,5 +161,5 @@ export function parseAnnotationMetadata(input: AnnotationMetadataInput): Annotat
 
 /** Defensive copy used by the runtime registry. Unknown input is rejected. */
 export function copyAnnotationMetadata(metadata: unknown): AnnotationMetadata | undefined {
-  return metadata === undefined ? undefined : parseAnnotationMetadata(metadata);
+  return parseAnnotationMetadata(metadata, true);
 }

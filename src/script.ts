@@ -30,6 +30,7 @@ import { carrySupportedDelta, relativeWorldDelta, supportedDescendantIds } from 
 import { searchObjects } from "./spatial/ObjectMatcher";
 import type { SearchOptions, SearchQuery } from "./spatial/types";
 import {
+  ANNOTATION_METADATA_SCHEMA_VERSION,
   parseAnnotationMetadata,
   type AnnotationMetadata,
 } from "./spatial/AnnotationMetadata";
@@ -68,6 +69,16 @@ import { dispatchGeminiInference, isDemoInferenceSuppressed } from "./utils/infe
 import type { SelectedMultiViewObject } from "./demo/multiViewDetection.ts";
 import { FloatingObjectPill, type TransformGizmoMode } from "./viewer/FloatingObjectPill.ts";
 import { BoxEditSession, type BoxEditCaptureView, type BoxEditResult } from "./viewer/BoxEditSession.ts";
+import { ManualOutlineSession } from "./viewer/ManualOutlineSession.ts";
+import { openManualAnnotationDetails, type ManualObjectDetails } from "./viewer/ManualAnnotationDetails.ts";
+import {
+  boxContainsSurface,
+  clusterAtSurface,
+  clusterOutlineHits,
+  fitOutlineBox,
+  outlineSamplePoints,
+  type OutlinePoint,
+} from "./viewer/manualAnnotationGeometry.ts";
 import { collectSelectionCenters, type SelectionCenters } from "./utils/boxEdit.ts";
 import { collectBrushLocalCenters } from "./utils/subtractBrush.ts";
 import { SubtractBrushSession, type AdditionBrushApplyResult, type SubtractBrushApplyResult } from "./viewer/SubtractBrushSession.ts";
@@ -219,8 +230,10 @@ interface ViewerAnnotation {
   metadata?: AnnotationMetadata;
   /** The box was hand-edited; a later detection must not replace it silently. */
   manualBox?: boolean;
+  surfacePoints?: readonly THREE.Vector3[];
   cardElement?: HTMLElement;
   dimensionsElement?: HTMLElement;
+  manualCard?: { label: HTMLButtonElement; title: HTMLElement; details: HTMLElement };
   worldGeneration: number;
 }
 
@@ -246,6 +259,17 @@ export class SplatViewer {
   public currentWorldUrl: string | null = null;
   private annotations: ViewerAnnotation[] = [];
   private isSelecting = false;
+  // Keep the existing Gemini capture workflow available for the demo and its validators.
+  private readonly legacyAnnotationTool = new URLSearchParams(window.location.search).get("annotationMode") === "gemini" ||
+    (import.meta.env.DEV && new URLSearchParams(window.location.search).get("demo") === "1");
+  private manualOutline: ManualOutlineSession | null = null;
+  private manualBoxReview: BoxEditSession | null = null;
+  private manualDetailsDialog: HTMLDialogElement | null = null;
+  private manualDetailsPreview: LineSegments2 | null = null;
+  private releaseManualDialogControls: (() => void) | null = null;
+  private openedManualAnnotation: ViewerAnnotation | null = null;
+  private manualScenePointer: { id: number; x: number; y: number; moved: boolean } | null = null;
+  private annotationCameraLocks = 0;
   // Read synchronously before scene clicks are possible; production defaults on.
   private readonly geminiInferenceEnabled = !isDemoInferenceSuppressed(
     window.location.search,
@@ -382,7 +406,7 @@ export class SplatViewer {
   private setupEventListeners() {
     window.addEventListener("resize", () => this.onWindowResize());
     window.addEventListener("keydown", (event) => {
-      if (this.brushSession) return;
+      if (this.brushSession || this.manualOutline || this.manualBoxReview || this.manualDetailsDialog) return;
       if (event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
       const target = event.target;
       const typing = target instanceof HTMLElement &&
@@ -406,6 +430,7 @@ export class SplatViewer {
   }
 
   private onWindowResize() {
+    if (this.manualOutline) this.closeManualOutline();
     this.camera.aspect = window.innerWidth / window.innerHeight;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(window.innerWidth, window.innerHeight);
@@ -415,7 +440,7 @@ export class SplatViewer {
     let lastTime = performance.now();
     this.renderer.setAnimationLoop((time) => {
       this.controls.update(this.cameraRig);
-      this.stepCameraOrient();
+      if (this.annotationCameraLocks === 0) this.stepCameraOrient();
       this.camera.updateMatrixWorld();
       // this.lockCameraHeightToGround();
       const MOVE_SPEED = 2.0;
@@ -428,22 +453,46 @@ export class SplatViewer {
         this.animateT.value = 0;
       }
 
-      if (!this.activeTransformAnnotation && !this.brushSession) this.updateMobileControls(deltaTime, MOVE_SPEED);
+      if (!this.activeTransformAnnotation && !this.brushSession && this.annotationCameraLocks === 0) {
+        this.updateMobileControls(deltaTime, MOVE_SPEED);
+      }
       this.updateAnnotationLabels();
       this.boxEditSession?.update();
+      this.manualBoxReview?.update();
       this.brushSession?.update();
       this.renderer.render(this.scene, this.camera);
     });
   }
 
   private setupClickInteraction() {
-    this.renderer.domElement.addEventListener("click", (e) => {
-      // Only trigger if a specific tool is active (optional)
-      if (!this.isSelecting || this.boxEditSession || this.brushSession) return;
+    const canvas = this.renderer.domElement;
+    canvas.addEventListener("pointerdown", (event) => {
+      this.manualScenePointer = event.button === 0
+        ? { id: event.pointerId, x: event.clientX, y: event.clientY, moved: false }
+        : null;
+    });
+    window.addEventListener("pointermove", (event) => {
+      const pointer = this.manualScenePointer;
+      if (pointer?.id === event.pointerId && Math.hypot(event.clientX - pointer.x, event.clientY - pointer.y) > 6) {
+        pointer.moved = true;
+      }
+    }, true);
+    window.addEventListener("pointercancel", () => { this.manualScenePointer = null; });
+    canvas.addEventListener("click", (e) => {
+      const pointer = this.manualScenePointer;
+      this.manualScenePointer = null;
+      if (this.boxEditSession || this.brushSession || this.manualOutline || this.manualBoxReview || this.manualDetailsDialog) return;
 
-      const rect = this.renderer.domElement.getBoundingClientRect();
+      const rect = canvas.getBoundingClientRect();
       const x = (e.clientX - rect.left) / rect.width;
       const y = (e.clientY - rect.top) / rect.height;
+      if (!this.isSelecting) {
+        if (pointer && !pointer.moved && Math.hypot(e.clientX - pointer.x, e.clientY - pointer.y) <= 6) {
+          this.openManualAnnotationAt(x, y);
+        }
+        return;
+      }
+      if (!this.legacyAnnotationTool) return;
       // Freeze the view synchronously, before any await, so the image sent to
       // Gemini, the click hit, and later sampling rays share one camera pose.
       const poseAtClick = Array.from(this.camera.matrixWorld.elements);
@@ -487,13 +536,369 @@ export class SplatViewer {
   }
 
   private setupAnnotationUI() {
-    const btn = document.getElementById("annotationToolButton");
-    if (btn) {
-      btn.addEventListener("click", () => {
-        btn.classList.toggle("active");
-        // FIX: Toggle the state
-        this.isSelecting = btn.classList.contains("active");
-      });
+    const btn = document.querySelector<HTMLButtonElement>("#annotationToolButton");
+    btn?.setAttribute("aria-pressed", "false");
+    if (btn && !this.legacyAnnotationTool) btn.disabled = true;
+    btn?.addEventListener("click", () => {
+      if (this.legacyAnnotationTool) this.setAnnotationToolActive(!this.isSelecting);
+      else if (this.manualOutline) this.closeManualOutline();
+      else this.beginManualOutline();
+    });
+  }
+
+  private setAnnotationToolActive(active: boolean): void {
+    this.isSelecting = active;
+    const button = document.getElementById("annotationToolButton");
+    button?.classList.toggle("active", active);
+    button?.setAttribute("aria-pressed", String(active));
+  }
+
+  private setManualAnnotationToolReady(ready: boolean): void {
+    if (this.legacyAnnotationTool) return;
+    const button = document.querySelector<HTMLButtonElement>("#annotationToolButton");
+    if (button) button.disabled = !ready;
+  }
+
+  private createAnnotationCameraLock(): (locked: boolean) => void {
+    let controls: { pointer: boolean; movement: boolean } | null = null;
+    return (locked) => {
+      if (locked && !controls) {
+        controls = { pointer: this.controls.pointerControls.enable, movement: this.controls.fpsMovement.enable };
+        this.annotationCameraLocks++;
+        this.cameraOrientTarget = null;
+        this.controls.pointerControls.enable = false;
+        this.controls.fpsMovement.enable = false;
+      } else if (!locked && controls) {
+        this.controls.pointerControls.enable = controls.pointer;
+        this.controls.fpsMovement.enable = controls.movement;
+        controls = null;
+        this.annotationCameraLocks--;
+      }
+    };
+  }
+
+  private beginManualOutline(): void {
+    if (!this.splatLoaded || this.brushSession || this.boxEditSession ||
+      this.manualBoxReview || this.manualDetailsDialog) return;
+    this.closeManualAnnotationCard();
+    if (this.selectedTransformAnnotation) {
+      this.selectedTransformAnnotation.pill?.hide();
+      this.stopAnnotationTransform(this.selectedTransformAnnotation);
+      this.selectedTransformAnnotation = null;
+    }
+    this.manualScenePointer = null;
+    const session = new ManualOutlineSession({
+      canvas: this.renderer.domElement,
+      setControlsLocked: this.createAnnotationCameraLock(),
+      onOutline: (outline, aspect) => void this.fitManualOutline(session, outline, aspect),
+      onCancel: () => this.closeManualOutline(),
+    });
+    this.manualOutline = session;
+    this.setAnnotationToolActive(true);
+  }
+
+  private closeManualOutline(): void {
+    if (!this.manualOutline) return;
+    this.manualOutline.dispose();
+    this.manualOutline = null;
+    this.setAnnotationToolActive(false);
+  }
+
+  private async fitManualOutline(
+    session: ManualOutlineSession,
+    outline: readonly OutlinePoint[],
+    aspect: number,
+  ): Promise<void> {
+    const retry = () => session.retry("Too few connected surface points. Try a tighter outline or a clearer view.");
+    try {
+      const samples = outlineSamplePoints(outline, aspect);
+      const binding = this.captureBoundSnapshot();
+      const hits: THREE.Vector3[] = [];
+      let nextYield = 0;
+      for (const sample of samples) {
+        if (performance.now() >= nextYield) {
+          await new Promise(requestAnimationFrame);
+          if (this.manualOutline !== session) return;
+          nextYield = performance.now() + 16;
+        }
+        const hit = this.getAnnotationPosition(binding, sample.x, sample.y);
+        if (hit) hits.push(hit);
+      }
+      if (this.manualOutline !== session) return;
+      const clusters = clusterOutlineHits(this.geometricContext, hits);
+      const review = (cluster: readonly THREE.Vector3[]) => {
+        const obb = fitOutlineBox(cluster);
+        if (!obb) {
+          retry();
+          return;
+        }
+        this.closeManualOutline();
+        this.reviewManualBox(obb, cluster);
+      };
+      if (clusters.length === 0) retry();
+      else if (clusters.length > 1) {
+        session.chooseCluster((seed) => {
+          const hit = this.getAnnotationPosition(binding, seed.x, seed.y);
+          const cluster = hit && clusterAtSurface(clusters, hit);
+          if (cluster) review(cluster);
+          else session.setStatus("No surface hit. Click another part of the object, or redraw.");
+        }, () => review(clusters[0]));
+      } else review(clusters[0]);
+    } catch (error) {
+      if (this.manualOutline !== session) return;
+      console.error("[manual-annotation] Could not fit the outline:", error);
+      session.retry("Could not fit the outline. Try drawing it again.");
+    }
+  }
+
+  private readonly pickManualSurface = (x: number, y: number): THREE.Vector3 | null =>
+    this.splatRay(x, y)?.intersection?.point ?? null;
+
+  private reviewManualBox(obb: OBB, points?: readonly THREE.Vector3[], details?: ManualObjectDetails): void {
+    this.manualBoxReview = new BoxEditSession({
+      scene: this.scene,
+      camera: this.camera,
+      domElement: this.renderer.domElement,
+      label: details?.name || "New object",
+      applyLabel: "Next",
+      dimensionUnit: "units",
+      obb,
+      color: SplatViewer.CHAT_SELECTED_COLOR,
+      captures: [],
+      selection: null,
+      surfaceBrush: { points, hitSurface: this.pickManualSurface },
+      previewSplat: this.currentSplat && isNonLodSplat(this.currentSplat) ? this.currentSplat : undefined,
+      poseBlocked: false,
+      setControlsLocked: this.createAnnotationCameraLock(),
+      onResetPose: () => null,
+      onApply: ({ obb: reviewed, surfacePoints }) => {
+        this.closeManualBoxReview();
+        this.enterManualObjectDetails(reviewed, surfacePoints, details);
+      },
+      onCancel: () => this.closeManualBoxReview(),
+    });
+  }
+
+  private closeManualBoxReview(): void {
+    this.manualBoxReview?.dispose();
+    this.manualBoxReview = null;
+  }
+
+  private enterManualObjectDetails(obb: OBB, points?: readonly THREE.Vector3[], initial?: ManualObjectDetails): void {
+    const preview = this.createAnnotationWireframe(obb, SplatViewer.CHAT_SELECTED_COLOR);
+    this.scene.add(preview);
+    this.manualDetailsPreview = preview;
+    this.showManualDialog(openManualAnnotationDetails({
+      initial,
+      dimensions: SplatViewer.formatManualDimensions(obb),
+      onBack: (details) => {
+        this.closeManualDialog();
+        this.reviewManualBox(obb, points, details);
+      },
+      onSave: (details) => this.saveManualAnnotation(obb, details, points),
+      onCancel: () => this.closeManualDialog(),
+    }));
+  }
+
+  private showManualDialog(dialog: HTMLDialogElement): void {
+    const setControlsLocked = this.createAnnotationCameraLock();
+    setControlsLocked(true);
+    this.releaseManualDialogControls = () => setControlsLocked(false);
+    this.manualDetailsDialog = dialog;
+    document.body.append(dialog);
+    dialog.showModal();
+  }
+
+  private closeManualDialog(): void {
+    this.manualDetailsDialog?.close();
+    this.manualDetailsDialog?.remove();
+    this.manualDetailsDialog = null;
+    this.releaseManualDialogControls?.();
+    this.releaseManualDialogControls = null;
+    const preview = this.manualDetailsPreview;
+    if (preview) {
+      preview.removeFromParent();
+      preview.geometry.dispose();
+      preview.material.dispose();
+      this.manualDetailsPreview = null;
+    }
+  }
+
+  private static manualMetadata(details: ManualObjectDetails): AnnotationMetadata {
+    return {
+      schemaVersion: ANNOTATION_METADATA_SCHEMA_VERSION,
+      category: details.category || undefined,
+      description: details.description || undefined,
+      attributes: details.location ? { location: details.location } : {},
+      provenance: { source: "manual" },
+    };
+  }
+
+  private static dimensionsOf(obb: OBB): DimensionSet {
+    return { width: obb.size.x, height: obb.size.y, depth: obb.size.z };
+  }
+
+  private static formatManualDimensions(obb: OBB): string {
+    const { width, height, depth } = SplatViewer.dimensionsOf(obb);
+    const dimensions = [width, height, depth].map((value) => value.toFixed(2)).join(" × ");
+    return `${dimensions} scene units (W × H × D)`;
+  }
+
+  private saveManualAnnotation(obb: OBB, details: ManualObjectDetails, surfacePoints?: readonly THREE.Vector3[]): boolean {
+    const splat = this.currentSplat;
+    const store = this.annotationMetadataStore;
+    if (!splat || !this.splatLoaded || !store) return false;
+    let annotationId: string;
+    let localObb: OBB;
+    try {
+      localObb = obbWorldToLocal(obb, splat);
+      annotationId = `annotation-${Math.max(this.annotationSequence, store.maxAnnotationSequence()) + 1}`;
+    } catch (error) {
+      console.error("[manual-annotation] Could not prepare the object for saving:", error);
+      return false;
+    }
+    const position = obbTopSurfaceCenter(obb);
+    const dimensions = SplatViewer.dimensionsOf(obb);
+    const metadata = SplatViewer.manualMetadata(details);
+    const manualBox = true;
+    if (!this.persistAnnotationMetadata({ apartmentId: annotationId, position, worldObb: obb, manualBox, surfacePoints },
+      details.name, metadata.description, metadata, dimensions)) return false;
+    const annotation = this.createAnnotationElement(position, details.name, {
+      annotationId, worldObb: obb, localObb, dimensions, metadata, description: metadata.description,
+      manualBox, surfacePoints, persistMetadata: false,
+    });
+    this.closeManualDialog();
+    this.openManualAnnotationCard(annotation);
+    return true;
+  }
+
+  private openManualAnnotationAt(x: number, y: number): void {
+    const manual = this.annotations.filter((annotation) => annotation.manualCard && annotation.worldObb);
+    if (!this.splatLoaded || manual.length === 0) return;
+    this.camera.updateWorldMatrix(true, false);
+    const point = this.splatRay(x, y)?.intersection?.point;
+    const hits = point ? manual.filter((annotation) => boxContainsSurface(annotation.worldObb!, point)) : [];
+    if (hits.length === 1) this.openManualAnnotationCard(hits[0]);
+    else {
+      this.closeManualAnnotationCard();
+      if (hits.length > 1) this.chooseManualAnnotation(hits);
+    }
+  }
+
+  private chooseManualAnnotation(annotations: readonly ViewerAnnotation[]): void {
+    const dialog = document.createElement("dialog");
+    dialog.className = "manual-object-dialog";
+    dialog.setAttribute("aria-label", "Choose an object");
+    const title = document.createElement("h2");
+    title.textContent = "Choose an object";
+    dialog.append(title);
+    for (const annotation of annotations) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "toolbar-btn";
+      const location = annotation.metadata?.attributes.location;
+      button.textContent = location ? `${annotation.label} · ${location}` : annotation.label ?? "Object";
+      button.onclick = () => {
+        this.closeManualDialog();
+        this.openManualAnnotationCard(annotation);
+      };
+      dialog.append(button);
+    }
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "toolbar-btn";
+    cancel.textContent = "Cancel";
+    cancel.onclick = () => this.closeManualDialog();
+    dialog.append(cancel);
+    dialog.oncancel = (event) => {
+      event.preventDefault();
+      this.closeManualDialog();
+    };
+    this.showManualDialog(dialog);
+  }
+
+  private openManualAnnotationCard(annotation: ViewerAnnotation): void {
+    if (!annotation.manualCard || !this.annotations.includes(annotation)) return;
+    if (this.openedManualAnnotation !== annotation) this.closeManualAnnotationCard();
+    if (this.selectedTransformAnnotation) {
+      this.selectedTransformAnnotation.pill?.hide();
+      this.stopAnnotationTransform(this.selectedTransformAnnotation);
+      this.selectedTransformAnnotation = null;
+    }
+    this.openedManualAnnotation = annotation;
+    annotation.manualCard.label.setAttribute("aria-expanded", "true");
+    if (annotation.cardElement) annotation.cardElement.style.display = "block";
+    if (annotation.helper) annotation.helper.visible = true;
+  }
+
+  private closeManualAnnotationCard(): void {
+    const annotation = this.openedManualAnnotation;
+    if (!annotation) return;
+    annotation.manualCard?.label.setAttribute("aria-expanded", "false");
+    if (annotation.cardElement) annotation.cardElement.style.display = "none";
+    if (annotation.helper) annotation.helper.visible = false;
+    this.openedManualAnnotation = null;
+  }
+
+  private editManualAnnotationDetails(annotation: ViewerAnnotation): void {
+    const { worldObb } = annotation;
+    if (!worldObb || !annotation.manualCard || this.manualDetailsDialog || this.boxEditSession || this.brushSession) return;
+    this.showManualDialog(openManualAnnotationDetails({
+      initial: {
+        name: annotation.label ?? "",
+        category: annotation.metadata?.category ?? "",
+        location: String(annotation.metadata?.attributes.location ?? ""),
+        description: annotation.description ?? "",
+      },
+      dimensions: SplatViewer.formatManualDimensions(worldObb),
+      onCancel: () => this.closeManualDialog(),
+      onSave: (details) => {
+        if (!this.annotations.includes(annotation) || !this.annotationMetadataStore) return false;
+        const metadata = SplatViewer.manualMetadata(details);
+        if (!this.persistAnnotationMetadata(annotation, details.name, metadata.description, metadata,
+          SplatViewer.dimensionsOf(worldObb))) return false;
+        annotation.label = details.name;
+        annotation.description = metadata.description;
+        annotation.metadata = metadata;
+        this.updateManualCardDetails(annotation);
+        if (this.spatialRegistry?.has(annotation.apartmentId)) {
+          this.spatialRegistry.update(annotation.apartmentId, {
+            semanticLabel: details.name,
+            metadata,
+            attributes: this.annotationSearchAttributes(details.name, metadata.description, metadata, true),
+          });
+          this.chatController?.inventoryChanged();
+        }
+        this.closeManualDialog();
+        return true;
+      },
+    }));
+  }
+
+  private updateManualCardDetails(annotation: ViewerAnnotation): void {
+    const card = annotation.manualCard;
+    if (!card) return;
+    card.label.textContent = annotation.label ?? "";
+    card.title.textContent = annotation.label ?? "";
+    card.details.replaceChildren();
+    const location = annotation.metadata?.attributes.location;
+    const category = annotation.metadata?.category;
+    if (location || category) {
+      const list = document.createElement("dl");
+      for (const [label, value] of [["Category", category], ["Location", location]] as const) {
+        if (typeof value !== "string" || !value) continue;
+        const term = document.createElement("dt");
+        term.textContent = label;
+        const description = document.createElement("dd");
+        description.textContent = String(value);
+        list.append(term, description);
+      }
+      card.details.append(list);
+    }
+    if (annotation.description) {
+      const description = document.createElement("p");
+      description.textContent = annotation.description;
+      card.details.append(description);
     }
   }
 
@@ -531,7 +936,13 @@ export class SplatViewer {
       const pos = ann.position.clone().project(this.camera);
 
       // Hide if behind camera (pos.z > 1) or out of frustum
-      if (pos.z > 1) {
+      if (ann.manualCard) {
+        const offscreen = pos.z < -1 || pos.z > 1 || Math.abs(pos.x) > 1 || Math.abs(pos.y) > 1;
+        ann.element.classList.toggle("annotation-container--offscreen", offscreen);
+        ann.element.style.display = offscreen && this.openedManualAnnotation !== ann ? "none" : "block";
+        ann.element.style.left = `${viewport.left + (pos.x * 0.5 + 0.5) * viewport.width}px`;
+        ann.element.style.top = `${viewport.top + (-pos.y * 0.5 + 0.5) * viewport.height}px`;
+      } else if (pos.z > 1) {
         ann.element.style.display = "none";
       } else {
         ann.element.style.display = "block";
@@ -633,6 +1044,10 @@ export class SplatViewer {
     annotation: ViewerAnnotation,
     options: { removeMetadata?: boolean; notifyInventory?: boolean } = {},
   ): void {
+    if (this.openedManualAnnotation === annotation) {
+      this.closeManualDialog();
+      this.closeManualAnnotationCard();
+    }
     if (this.boxEditAnnotation === annotation) this.endBoxEdit(annotation, { reopen: false });
     if (this.brushAnnotation === annotation) this.endBrush(annotation, { reopen: false });
     this.stopAnnotationTransform(annotation);
@@ -674,6 +1089,10 @@ export class SplatViewer {
   }
 
   private clearWorldResources(): void {
+    this.setManualAnnotationToolReady(false);
+    this.closeManualOutline();
+    this.closeManualBoxReview();
+    this.closeManualDialog();
     if (import.meta.env.DEV) diagnosticSession.onSceneChange();
     if (this.boxEditAnnotation) this.endBoxEdit(this.boxEditAnnotation, { reopen: false });
     if (this.brushAnnotation) this.endBrush(this.brushAnnotation, { reopen: false });
@@ -697,6 +1116,9 @@ export class SplatViewer {
   }
 
   public async clearAllSelections(): Promise<void> {
+    this.closeManualOutline();
+    this.closeManualBoxReview();
+    this.closeManualDialog();
     this.multiViewClearGeneration++;
     this.clearChatSelection();
     const owner = this.objectHighlighter;
@@ -824,15 +1246,11 @@ export class SplatViewer {
       this.spatialRegistry = new SpatialObjectRegistry();
       this.annotationMetadataStore = this.createAnnotationMetadataStore(url);
       const storedAnnotations = this.loadStoredAnnotations();
-      // Persisted IDs seed the monotonic sequence; a page/session reload can
-      // therefore never reuse an existing annotation ID for this scene.
-      this.annotationSequence = Math.max(
-        this.annotationSequence,
-        this.annotationMetadataStore?.maxAnnotationSequence() ?? 0,
-      );
+      // Restoring each record advances the annotation sequence using its ID.
       for (const record of storedAnnotations) this.restoreStoredAnnotation(record);
       this.splatLoaded = true;
       this.currentWorldUrl = url;
+      this.setManualAnnotationToolReady(true);
       this.chatController?.setSceneStatus("ready");
       return true;
     } catch (error) {
@@ -847,9 +1265,8 @@ export class SplatViewer {
     }
   }
   /**
-   * Live-camera splat raycast. No longer used by the annotation pipeline
-   * (click, sampling and fallback all use snapshot rays); retained as the
-   * legacy reference for before/after comparison in validation scripts.
+   * Live-camera splat raycast for picking saved objects and comparing the
+   * current view with the frozen rays used during annotation creation.
    */
   public splatRay(
     normalizedX: number,
@@ -1058,7 +1475,8 @@ export class SplatViewer {
     const normalizedLabel = label.trim().toLowerCase();
     if (!normalizedLabel) return null;
     const candidates = this.annotations.filter((entry) =>
-      entry.manualBox && entry.sourceResponseId !== responseId && entry.label?.trim().toLowerCase() === normalizedLabel);
+      entry.manualBox && !entry.manualCard &&
+      entry.sourceResponseId !== responseId && entry.label?.trim().toLowerCase() === normalizedLabel);
     return candidates.length === 1 ? candidates[0] : null;
   }
 
@@ -1099,10 +1517,12 @@ export class SplatViewer {
       persistMetadata?: boolean;
       notifyInventory?: boolean;
       manualBox?: boolean;
+      surfacePoints?: readonly THREE.Vector3[];
     } = {},
   ): ViewerAnnotation {
     const container = document.createElement("div");
     container.className = "annotation-container";
+    const manual = options.metadata?.provenance?.source === "manual";
     const pin = document.createElement("div");
     pin.className = "annotation-pin";
     const labelButton = document.createElement("button");
@@ -1112,6 +1532,11 @@ export class SplatViewer {
 
     const card = document.createElement("div");
     card.className = "annotation-card";
+    if (manual) {
+      card.classList.add("annotation-card--manual");
+      labelButton.setAttribute("aria-expanded", "false");
+      container.classList.add("annotation-container--manual");
+    }
     card.style.display = "none";
     const title = document.createElement("h3");
     title.textContent = label;
@@ -1119,11 +1544,18 @@ export class SplatViewer {
     let dimensionsElement: HTMLElement | undefined;
     if (options.dimensions) {
       const dimensions = document.createElement("h2");
-      dimensions.textContent = SplatViewer.formatDimensions(options.dimensions);
+      dimensions.textContent = manual && options.worldObb
+        ? SplatViewer.formatManualDimensions(options.worldObb)
+        : SplatViewer.formatDimensions(options.dimensions);
       card.appendChild(dimensions);
       dimensionsElement = dimensions;
     }
-    if (options.description) {
+    let manualDetails: HTMLElement | undefined;
+    if (manual) {
+      manualDetails = document.createElement("div");
+      manualDetails.className = "manual-card-details";
+      card.appendChild(manualDetails);
+    } else if (options.description) {
       const description = document.createElement("p");
       description.textContent = options.description;
       card.appendChild(description);
@@ -1137,6 +1569,13 @@ export class SplatViewer {
     closeBtn.className = "close-btn";
     closeBtn.textContent = "Close";
     const editableBox = Boolean(options.worldObb && options.localObb);
+    const cardEditDetailsBtn = manual ? document.createElement("button") : undefined;
+    if (cardEditDetailsBtn) {
+      cardEditDetailsBtn.type = "button";
+      cardEditDetailsBtn.className = "close-btn";
+      cardEditDetailsBtn.textContent = "Edit details";
+      card.appendChild(cardEditDetailsBtn);
+    }
     let cardEditBtn: HTMLButtonElement | undefined;
     if (editableBox && !canMove) {
       // No move toolbar for this annotation (for example after a reload): keep box editing reachable from the card.
@@ -1181,14 +1620,21 @@ export class SplatViewer {
       description: options.description ?? options.metadata?.description,
       metadata: options.metadata,
       manualBox: options.manualBox === true ? true : undefined,
+      surfacePoints: options.surfacePoints,
       cardElement: card,
       dimensionsElement,
+      ...(manualDetails ? { manualCard: { label: labelButton, title, details: manualDetails } } : {}),
       worldGeneration: this.worldGeneration,
     };
     cardEditBtn?.addEventListener("click", (event) => {
       event.stopPropagation();
       this.beginBoxEdit(annotation);
     });
+    cardEditDetailsBtn?.addEventListener("click", (event) => {
+      event.stopPropagation();
+      this.editManualAnnotationDetails(annotation);
+    });
+    if (manual) this.updateManualCardDetails(annotation);
     if (canMove) {
       annotation.pill = new FloatingObjectPill(document.body, {
         onModeChange: (mode) => this.setAnnotationTransformMode(annotation, mode),
@@ -1222,7 +1668,14 @@ export class SplatViewer {
     }
     const toggleCard = (event: MouseEvent) => {
       event.stopPropagation();
-      if (this.brushSession) return;
+      if (this.brushSession || this.manualOutline || this.manualBoxReview || this.manualDetailsDialog) return;
+      if (manual) {
+        if (this.boxEditSession) return;
+        if (this.openedManualAnnotation === annotation) this.closeManualAnnotationCard();
+        else this.openManualAnnotationCard(annotation);
+        return;
+      }
+      this.closeManualAnnotationCard();
       if (canMove) {
         const pill = annotation.pill;
         if (!pill) return;
@@ -1256,6 +1709,10 @@ export class SplatViewer {
     // Close only hides the card; the annotation and its data stay in the scene.
     closeBtn.addEventListener("click", (event) => {
       event.stopPropagation();
+      if (manual) {
+        this.closeManualAnnotationCard();
+        return;
+      }
       card.style.display = "none";
       if (this.selectedTransformAnnotation === annotation) this.selectedTransformAnnotation = null;
       this.stopAnnotationTransform(annotation);
@@ -1268,28 +1725,14 @@ export class SplatViewer {
       this.registerApartment(annotation.apartmentId, annotation.worldObb);
 
       if (this.currentSplat) {
-        const box = new THREE.BoxGeometry(
-          options.localObb.size.x,
-          options.localObb.size.y,
-          options.localObb.size.z,
-        );
-        const edges = new THREE.EdgesGeometry(box);
-        box.dispose();
-        const wideEdges = new LineSegmentsGeometry().fromEdgesGeometry(edges);
-        edges.dispose();
-        const helperMaterial = new LineMaterial({
-          color: new THREE.Color().setRGB(...color),
-          linewidth: 4,
-        });
-        const helper = new LineSegments2(wideEdges, helperMaterial);
-        helper.position.copy(options.localObb.position);
-        helper.quaternion.copy(options.localObb.quaternion);
-        helper.visible = true;
+        const helper = this.createAnnotationWireframe(options.localObb,
+          manual ? SplatViewer.CHAT_SELECTED_COLOR : new THREE.Color().setRGB(...color));
+        helper.visible = !manual;
         this.currentSplat.add(helper);
         annotation.helper = helper;
-        annotation.helperBaseColor = helperMaterial.color.clone();
+        annotation.helperBaseColor = helper.material.color.clone();
 
-        if (ENABLE_GAUSSIAN_HIGHLIGHTING && !options.selectionOwner && !options.suppressHighlight) {
+        if (ENABLE_GAUSSIAN_HIGHLIGHTING && !manual && !options.selectionOwner && !options.suppressHighlight) {
           const fallback = new HoverTint(this.currentSplat, {
             space: "splat",
             color,
@@ -1318,6 +1761,18 @@ export class SplatViewer {
     return annotation;
   }
 
+  private createAnnotationWireframe(obb: OBB, color: THREE.Color): LineSegments2 {
+    const box = new THREE.BoxGeometry(obb.size.x, obb.size.y, obb.size.z);
+    const edges = new THREE.EdgesGeometry(box);
+    box.dispose();
+    const geometry = new LineSegmentsGeometry().fromEdgesGeometry(edges);
+    edges.dispose();
+    const helper = new LineSegments2(geometry, new LineMaterial({ color, linewidth: 4 }));
+    helper.position.copy(obb.position);
+    helper.quaternion.copy(obb.quaternion);
+    return helper;
+  }
+
   private static formatDimensions(dimensions: DimensionSet): string {
     return [dimensions.width, dimensions.height, dimensions.depth].map((value) => `${value.toFixed(2)}m`).join(" × ");
   }
@@ -1340,6 +1795,7 @@ export class SplatViewer {
 
   /** Start a non-destructive draft over the active label's committed, effective centers. */
   public beginSubtractBrush(annotation: ViewerAnnotation): boolean {
+    if (this.manualOutline || this.manualBoxReview || this.manualDetailsDialog) return false;
     const splat = this.currentSplat;
     const owner = annotation.selectionOwner;
     const objectId = annotation.transformObjectId;
@@ -1451,6 +1907,7 @@ export class SplatViewer {
   }
 
   public beginAddBrush(annotation: ViewerAnnotation): boolean {
+    if (this.manualOutline || this.manualBoxReview || this.manualDetailsDialog) return false;
     const splat = this.currentSplat;
     const owner = annotation.selectionOwner;
     const objectId = annotation.transformObjectId;
@@ -1659,11 +2116,12 @@ export class SplatViewer {
    * gated behind Reset pose inside the session.
    */
   public beginBoxEdit(annotation: ViewerAnnotation): boolean {
-    if (this.brushSession) return false;
+    if (this.brushSession || this.manualOutline || this.manualBoxReview || this.manualDetailsDialog) return false;
     const splat = this.currentSplat;
     const obb = annotation.worldObb;
     if (!splat || !obb || annotation.worldGeneration !== this.worldGeneration || !this.annotations.includes(annotation)) return false;
     if (this.boxEditSession) this.endBoxEdit(this.boxEditAnnotation!, { reopen: false });
+    this.closeManualAnnotationCard();
 
     this.stopAnnotationTransform(annotation);
     annotation.pill?.hide();
@@ -1686,22 +2144,6 @@ export class SplatViewer {
       }
     }
 
-    let capturedControls: { pointer: boolean; movement: boolean } | null = null;
-    const setControlsLocked = (locked: boolean) => {
-      if (locked) {
-        capturedControls ??= {
-          pointer: this.controls.pointerControls.enable,
-          movement: this.controls.fpsMovement.enable,
-        };
-        this.controls.pointerControls.enable = false;
-        this.controls.fpsMovement.enable = false;
-      } else if (capturedControls) {
-        this.controls.pointerControls.enable = capturedControls.pointer;
-        this.controls.fpsMovement.enable = capturedControls.movement;
-        capturedControls = null;
-      }
-    };
-
     let captures: readonly BoxEditCaptureView[] = [];
     try {
       captures = this.boxEditCaptureSource?.() ?? [];
@@ -1714,10 +2156,15 @@ export class SplatViewer {
       camera: this.camera,
       domElement: this.renderer.domElement,
       label: annotation.label ?? "Object",
+      dimensionUnit: annotation.manualCard ? "units" : undefined,
       obb: new OBB(obb),
       color: annotation.helperBaseColor ?? SplatViewer.CHAT_SELECTED_COLOR,
       captures,
       selection,
+      surfaceBrush: annotation.manualCard
+        ? { points: annotation.surfacePoints, hitSurface: this.pickManualSurface }
+        : undefined,
+      previewSplat: annotation.manualCard && isNonLodSplat(splat) ? splat : undefined,
       ...(selection && owner && objectId && liveSelection ? {
         scanCandidates: async (draft: OBB, start: OBB) => {
           const lifted = await liftCluster(splat, draft, {
@@ -1742,7 +2189,7 @@ export class SplatViewer {
         },
       } : {}),
       poseBlocked: Boolean(annotation.transformDirty),
-      setControlsLocked,
+      setControlsLocked: this.createAnnotationCameraLock(),
       onResetPose: () => {
         this.resetAnnotationTransform(annotation);
         return annotation.worldObb ? new OBB(annotation.worldObb) : null;
@@ -1768,7 +2215,9 @@ export class SplatViewer {
     session?.dispose();
     if (annotation.helper && helperWasVisible !== undefined) annotation.helper.visible = helperWasVisible;
     if (!options.reopen || !this.annotations.includes(annotation) || annotation.worldGeneration !== this.worldGeneration) return;
-    if (annotation.pill) {
+    if (annotation.manualCard) {
+      this.openManualAnnotationCard(annotation);
+    } else if (annotation.pill) {
       this.selectedTransformAnnotation = annotation;
       this.showAnnotationPill(annotation);
       this.setAnnotationTransformMode(annotation, "translate");
@@ -1813,6 +2262,17 @@ export class SplatViewer {
       if (stale()) return;
 
       const obb = new OBB(result.obb);
+      const dimensions = SplatViewer.dimensionsOf(obb);
+      if (annotation.manualCard && (!this.annotationMetadataStore || !this.persistAnnotationMetadata({
+        apartmentId: annotation.apartmentId,
+        worldObb: obb,
+        position: obbTopSurfaceCenter(obb),
+        manualBox: true,
+        surfacePoints: result.surfacePoints,
+      }, annotation.label ?? "Object", annotation.description, annotation.metadata, dimensions))) {
+        session.setError("Could not save the box. Your edits are still here. Try applying again.");
+        return;
+      }
       // The corrected box becomes the object's new original pose.
       annotation.initialObb = new OBB(obb);
       annotation.currentObb = new OBB(obb);
@@ -1822,19 +2282,24 @@ export class SplatViewer {
       this.syncAnnotationObb(annotation, obb, splat);
       this.rebuildAnnotationHelper(annotation, splat);
       annotation.manualBox = true;
+      if (annotation.manualCard) annotation.surfacePoints = result.surfacePoints;
 
-      const dimensions = { width: obb.size.x, height: obb.size.y, depth: obb.size.z };
+      const dimensionText = annotation.manualCard
+        ? SplatViewer.formatManualDimensions(obb)
+        : SplatViewer.formatDimensions(dimensions);
       if (annotation.dimensionsElement) {
-        annotation.dimensionsElement.textContent = SplatViewer.formatDimensions(dimensions);
+        annotation.dimensionsElement.textContent = dimensionText;
       } else if (annotation.cardElement) {
         const heading = document.createElement("h2");
-        heading.textContent = SplatViewer.formatDimensions(dimensions);
+        heading.textContent = dimensionText;
         annotation.cardElement.querySelector("h3")?.after(heading);
         annotation.dimensionsElement = heading;
       }
       // Spatial Search and the saved record are updated together with the wireframe and pin.
       this.updateSpatialObjectForAnnotation(annotation);
-      this.persistAnnotationMetadata(annotation, annotation.label ?? "Object", annotation.description, annotation.metadata, dimensions);
+      if (!annotation.manualCard) {
+        this.persistAnnotationMetadata(annotation, annotation.label ?? "Object", annotation.description, annotation.metadata, dimensions);
+      }
       this.endBoxEdit(annotation, { reopen: true });
     } catch (error) {
       console.error("[box-edit] Applying the box edit failed:", error);
@@ -2130,12 +2595,7 @@ export class SplatViewer {
         objectId: annotation.apartmentId,
         semanticLabel: details.label,
         metadata: details.metadata,
-        attributes: {
-          ...deriveSearchAttributes(details.label, details.description),
-          ...(details.description ? { description: details.description } : {}),
-          ...details.metadata?.attributes,
-          obb: details.clusterObb ? "cluster" : "point",
-        },
+        attributes: this.annotationSearchAttributes(details.label, details.description, details.metadata, details.clusterObb),
         // The registry stores defensive clones; `!` is safe: a cluster-fitted
         // annotation always has `worldObb` assigned before this call.
         worldObb: details.clusterObb
@@ -2148,6 +2608,20 @@ export class SplatViewer {
     } catch (error) {
       console.error(`[registry] Failed to register ${annotation.apartmentId}:`, error);
     }
+  }
+
+  private annotationSearchAttributes(
+    label: string,
+    description: string | undefined,
+    metadata: AnnotationMetadata | undefined,
+    clusterObb: boolean,
+  ) {
+    return {
+      ...deriveSearchAttributes(label, description),
+      ...(description ? { description } : {}),
+      ...metadata?.attributes,
+      obb: clusterObb ? "cluster" : "point",
+    };
   }
 
   private createAnnotationMetadataStore(url: string): SceneAnnotationMetadataStore | null {
@@ -2188,6 +2662,9 @@ export class SplatViewer {
       const localObb = worldObb && this.currentSplat
         ? obbWorldToLocal(worldObb, this.currentSplat)
         : undefined;
+      const samples = record.geometry.surfaceSamples;
+      const surfacePoints = samples && Array.from({ length: samples.length / 3 }, (_, i) =>
+        new THREE.Vector3().fromArray(samples, i * 3));
       this.createAnnotationElement(position, record.label, {
         annotationId: record.annotationId,
         description: record.description,
@@ -2196,6 +2673,7 @@ export class SplatViewer {
         worldObb,
         localObb,
         manualBox: record.manualBox,
+        surfacePoints,
         sourceObjectId: record.sourceObjectId,
         persistMetadata: false,
       });
@@ -2205,7 +2683,7 @@ export class SplatViewer {
   }
 
   private persistAnnotationMetadata(
-    annotation: ViewerAnnotation,
+    annotation: Pick<ViewerAnnotation, "apartmentId" | "position" | "worldObb" | "manualBox" | "sourceObjectId" | "surfacePoints">,
     label: string,
     description: string | undefined,
     metadata: AnnotationMetadata | undefined,
@@ -2223,6 +2701,7 @@ export class SplatViewer {
         worldObb: annotation.worldObb,
         dimensions: annotationDimensions,
         manualBox: annotation.manualBox,
+        surfaceSamples: annotation.surfacePoints?.flatMap((point) => point.toArray()),
         sourceObjectId: annotation.sourceObjectId,
       }), replaceAnnotationId);
       return true;
@@ -2464,6 +2943,8 @@ export class SplatViewer {
       hide(annotation.transformHelper);
     }
     hide(this.boxEditSession?.group);
+    hide(this.manualBoxReview?.group);
+    hide(this.manualDetailsPreview ?? undefined);
     return () => {
       for (const entry of hidden) entry.object.visible = entry.visible;
     };

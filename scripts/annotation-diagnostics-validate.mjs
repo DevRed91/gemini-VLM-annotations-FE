@@ -203,7 +203,7 @@ try {
   const page = await browser.newPage({ viewport: { width: 640, height: 480 } });
   page.setDefaultTimeout(180000);
   collectPage(page, consoleMessages, pageErrors);
-  await page.goto(`${baseURL}/`, { waitUntil: "domcontentloaded" });
+  await page.goto(`${baseURL}/?annotationMode=gemini`, { waitUntil: "domcontentloaded" });
   await waitForRaycastReady(page);
 
   const tests = [];

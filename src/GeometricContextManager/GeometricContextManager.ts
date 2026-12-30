@@ -27,6 +27,16 @@ export interface DBSCANClusterReport {
 
 /** Phase 1 DBSCAN extraction; semantic identity is owned by the registry. */
 export default class GeometricContextManager {
+  clusterPoints(rawPoints: readonly Vector3[], eps: number, minPts: number): {
+    clusters: number[][];
+    libraryNoise: number[];
+  } {
+    if (rawPoints.length < minPts) return { clusters: [], libraryNoise: [] };
+    const dataset = rawPoints.map((point) => [point.x, point.y, point.z]);
+    const dbscan = new DBSCAN();
+    return { clusters: dbscan.run(dataset, eps, minPts), libraryNoise: dbscan.noise };
+  }
+
   registerAndMeasureObject(
     className: string,
     rawPoints: Vector3[],
@@ -46,9 +56,7 @@ export default class GeometricContextManager {
     const minPts = options.minPts ?? 10;
     if (rawPoints.length < minPts) return null;
 
-    const dataset = rawPoints.map((point) => [point.x, point.y, point.z]);
-    const dbscan = new DBSCAN();
-    const clusters = dbscan.run(dataset, eps, minPts);
+    const { clusters, libraryNoise } = this.clusterPoints(rawPoints, eps, minPts);
     if (options.onClusters) {
       const assigned = new Uint8Array(rawPoints.length);
       for (const cluster of clusters) {
@@ -61,7 +69,7 @@ export default class GeometricContextManager {
       options.onClusters({
         clusters,
         noise,
-        libraryNoise: [...dbscan.noise],
+        libraryNoise: [...libraryNoise],
       });
     }
     if (clusters.length === 0) return null;

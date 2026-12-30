@@ -111,7 +111,7 @@ try {
     }
   };
 
-  await page.goto(`${baseURL}/`, { waitUntil: "domcontentloaded" });
+  await page.goto(`${baseURL}/?annotationMode=gemini`, { waitUntil: "domcontentloaded" });
   await page.evaluate(() => localStorage.clear());
   await page.reload({ waitUntil: "domcontentloaded" });
   await page.waitForFunction(

@@ -44,7 +44,7 @@ try {
   const page = await browser.newPage({ viewport: { width: 900, height: 600 } });
   page.on("pageerror", (e) => console.error(`[page error] ${e.message}`));
   page.on("console", (m) => { if (["warning", "error"].includes(m.type())) console.log(`[console.${m.type()}] ${m.text().slice(0, 300)}`); });
-  await page.goto(`${baseURL}/`, { waitUntil: "domcontentloaded" });
+  await page.goto(`${baseURL}/?annotationMode=gemini`, { waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => window.__sl?.viewer?.splatLoaded === true, null, { timeout: 120000 });
 
   // Shared in-page instrumentation.

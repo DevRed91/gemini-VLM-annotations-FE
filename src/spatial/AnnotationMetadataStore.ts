@@ -3,8 +3,8 @@
  * minimum annotation presentation data needed to restore it in the viewer.
  *
  * Storage is keyed by normalized scene URL, so one world can never expose
- * another world's records. No database, backend, or Gaussian indices are used;
- * only semantic metadata, pin/OBB pose, and dimensions are persisted.
+ * another world's records. Manual annotations can store a bounded set of
+ * world-space surface samples for reopening the brush editor.
  */
 
 import {
@@ -48,6 +48,7 @@ export interface SceneAnnotationRecord {
   readonly geometry: {
     readonly kind: "cluster" | "point";
     readonly obb?: OBBJson;
+    readonly surfaceSamples?: readonly number[];
   };
   readonly dimensions?: AnnotationDimensionsJson;
   /** True once the user has hand-edited the box; a later detection must not silently replace it. */
@@ -75,6 +76,7 @@ export type OBBLike = {
 };
 
 const STORE_PREFIX = "gemini-annotation-metadata:v1";
+export const MAX_MANUAL_SURFACE_SAMPLES = 2048;
 
 function finiteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
@@ -133,6 +135,12 @@ function dimensions(value: unknown): AnnotationDimensionsJson {
   });
 }
 
+function surfaceSamples(value: unknown): readonly number[] | undefined {
+  if (!Array.isArray(value) || value.length === 0 || value.length % 3 !== 0 ||
+    value.length > 3 * MAX_MANUAL_SURFACE_SAMPLES || !value.every(finiteNumber)) return undefined;
+  return Object.freeze([...value]);
+}
+
 function normalizeRecord(input: unknown): SceneAnnotationRecord {
   if (!input || typeof input !== "object" || Array.isArray(input)) {
     throw new TypeError("A scene annotation record is required");
@@ -148,11 +156,14 @@ function normalizeRecord(input: unknown): SceneAnnotationRecord {
   if (!raw.geometry || typeof raw.geometry !== "object") {
     throw new TypeError("geometry is required");
   }
-  const geometryRaw = raw.geometry as { kind?: unknown; obb?: unknown };
+  const geometryRaw = raw.geometry as { kind?: unknown; obb?: unknown; surfaceSamples?: unknown };
   if (geometryRaw.kind !== "cluster" && geometryRaw.kind !== "point") {
     throw new TypeError('geometry.kind must be "cluster" or "point"');
   }
   const metadata = copyAnnotationMetadata(raw.metadata);
+  const samples = geometryRaw.kind === "cluster" && metadata?.provenance?.source === "manual"
+    ? surfaceSamples(geometryRaw.surfaceSamples)
+    : undefined;
   const description = typeof raw.description === "string" && raw.description.trim()
     ? raw.description.trim()
     : undefined;
@@ -167,6 +178,7 @@ function normalizeRecord(input: unknown): SceneAnnotationRecord {
     geometry: Object.freeze({
       kind: geometryRaw.kind,
       ...(geometryRaw.kind === "cluster" ? { obb: obb(geometryRaw.obb, "geometry.obb") } : {}),
+      ...(samples ? { surfaceSamples: samples } : {}),
     }),
     ...(raw.dimensions === undefined ? {} : { dimensions: dimensions(raw.dimensions) }),
     ...(raw.manualBox === true ? { manualBox: true } : {}),
@@ -184,6 +196,7 @@ export function createSceneAnnotationRecord(input: {
   readonly metadata?: AnnotationMetadata;
   readonly position: { readonly x: number; readonly y: number; readonly z: number };
   readonly worldObb?: OBBLike | null;
+  readonly surfaceSamples?: readonly number[];
   readonly dimensions?: AnnotationDimensionsJson | null;
   readonly manualBox?: boolean;
   readonly sourceObjectId?: string;
@@ -199,6 +212,7 @@ export function createSceneAnnotationRecord(input: {
     geometry: {
       kind,
       ...(kind === "cluster" ? { obb: input.worldObb } : {}),
+      ...(input.surfaceSamples ? { surfaceSamples: input.surfaceSamples } : {}),
     },
     ...(input.dimensions ? { dimensions: input.dimensions } : {}),
     ...(input.manualBox ? { manualBox: true } : {}),
