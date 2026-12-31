@@ -17,7 +17,6 @@ import {
   type SelectionClassification,
 } from "../utils/boxEdit";
 import type { ViewSnapshot } from "./ViewSnapshot";
-import { ManualSurfaceBrush, type ManualSurfaceBrushSource } from "./ManualSurfaceBrush.ts";
 import type { SplatMesh } from "@sparkjsdev/spark";
 import { ManualSelectionHighlight } from "./ManualSelectionHighlight.ts";
 
@@ -47,7 +46,6 @@ export interface BoxEditResult {
   readonly expectedIndices: Uint32Array | null;
   /** Approved new indices included in selectedIndices. */
   readonly addedIndices: Uint32Array;
-  readonly surfacePoints?: readonly THREE.Vector3[];
 }
 
 export interface BoxEditCandidates {
@@ -63,7 +61,6 @@ export interface BoxEditSessionOptions {
   label: string;
   applyLabel?: string;
   dimensionUnit?: string;
-  surfaceBrush?: ManualSurfaceBrushSource;
   previewSplat?: SplatMesh;
   /** The annotation's current box. Editing happens at this pose. */
   obb: OBB;
@@ -163,13 +160,8 @@ export class BoxEditSession {
   private candidates: BoxEditCandidates | null = null;
   private readonly rejectedAdditions = new Set<number>();
   private applying = false;
-  private surfaceBrush: ManualSurfaceBrush | null = null;
-  private surfacePoints?: readonly THREE.Vector3[];
   private surfaceHighlight?: ManualSelectionHighlight;
   private highlightedBox?: OBB;
-  private refitFromBrush = false;
-  private readonly brushButton = el("button", "box-edit__btn", "Refine with brush");
-  private readonly editPanel = el("div");
 
   private readonly wire: THREE.LineSegments;
   private readonly handles = new Map<BoxFace["id"], THREE.Mesh>();
@@ -196,7 +188,6 @@ export class BoxEditSession {
   private readonly views: PreviewView[] = [];
 
   constructor(options: BoxEditSessionOptions) {
-    this.surfacePoints = options.surfaceBrush?.points;
     this.options = options;
     this.startObb = new OBB(options.obb);
     this.draftObb = new OBB(options.obb);
@@ -204,7 +195,6 @@ export class BoxEditSession {
     if (options.previewSplat) {
       this.surfaceHighlight = new ManualSelectionHighlight(options.previewSplat, () => {
         this.surfaceHighlight = undefined;
-        this.surfaceBrush?.showSampleMarkers();
         this.setError("Splat highlighting is unavailable for this scene.");
       });
     }
@@ -353,8 +343,6 @@ export class BoxEditSession {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.surfaceBrush?.dispose();
-    this.surfaceBrush = null;
     this.surfaceHighlight?.dispose();
     this.options.domElement.removeEventListener("pointerdown", this.onPointerDown, { capture: true });
     window.removeEventListener("pointermove", this.onPointerMove);
@@ -470,58 +458,14 @@ export class BoxEditSession {
     this.applyButton.addEventListener("click", () => this.apply());
     this.cancelButton.addEventListener("click", () => this.cancel());
     const actions = el("div", "box-edit__actions");
-    if (options.surfaceBrush) {
-      this.brushButton.type = "button";
-      this.brushButton.addEventListener("click", () => this.openSurfaceBrush());
-      actions.append(this.brushButton);
-    }
     actions.append(this.cancelButton, this.applyButton);
 
-    this.editPanel.append(title, hint, this.gate, this.dimsText, this.controlsRow);
-    this.editPanel.append(this.addButton, this.previewMessage, this.membershipStatus);
-    if (options.captures.length > 0) this.editPanel.append(viewsRow);
-    this.editPanel.append(actions);
-    this.panel.append(this.editPanel);
+    this.panel.append(title, hint, this.gate, this.dimsText, this.controlsRow);
+    this.panel.append(this.addButton, this.previewMessage, this.membershipStatus);
+    if (options.captures.length > 0) this.panel.append(viewsRow);
+    this.panel.append(actions);
     document.head.append(this.style);
     document.body.append(this.panel);
-  }
-
-  private openSurfaceBrush(): void {
-    const source = this.options.surfaceBrush;
-    if (!source || this.surfaceBrush || this.applying || this.drag || this.poseBlocked) return;
-    this.editPanel.hidden = true;
-    this.handleGroup.visible = false;
-    this.hoverFace = null;
-    this.options.domElement.style.cursor = "";
-    this.surfaceBrush = new ManualSurfaceBrush({
-      ...source,
-      points: this.surfacePoints,
-      parent: this.panel,
-      group: this.group,
-      canvas: this.options.domElement,
-      camera: this.options.camera,
-      box: this.draft,
-      setControlsLocked: this.options.setControlsLocked,
-      onPreview: this.surfaceHighlight && ((points) => this.surfaceHighlight?.update(this.draftObb, points)),
-      onCancel: () => this.closeSurfaceBrush(),
-      onRefit: (box, points) => {
-        this.draftObb = box;
-        this.surfacePoints = points;
-        this.refitFromBrush = true;
-        this.closeSurfaceBrush();
-        this.refresh();
-      },
-    });
-  }
-
-  private closeSurfaceBrush(): void {
-    this.surfaceBrush?.dispose();
-    this.surfaceBrush = null;
-    this.editPanel.hidden = false;
-    this.handleGroup.visible = !this.poseBlocked;
-    this.highlightedBox = undefined;
-    this.dirty = true;
-    this.brushButton.focus({ preventScroll: true });
   }
 
   private applyBlockedState(): void {
@@ -537,9 +481,9 @@ export class BoxEditSession {
   private refresh(): void {
     if (this.disposed) return;
     const obb = this.draftObb;
-    if (!this.surfaceBrush && this.surfaceHighlight && this.highlightedBox !== obb) {
+    if (this.surfaceHighlight && this.highlightedBox !== obb) {
       this.highlightedBox = obb;
-      this.surfaceHighlight.update(obb, this.refitFromBrush ? this.surfacePoints : undefined, true);
+      this.surfaceHighlight.update(obb);
     }
 
     const positions = this.wire.geometry.getAttribute("position") as THREE.BufferAttribute;
@@ -722,7 +666,7 @@ export class BoxEditSession {
   // --------------------------------------------------------------- actions
 
   private apply(): void {
-    if (this.disposed || this.surfaceBrush || this.poseBlocked || this.applyButton.disabled) return;
+    if (this.disposed || this.poseBlocked || this.applyButton.disabled) return;
     const selection = this.options.selection;
     const membership = selection
       ? composeBoxMembershipPreview(
@@ -740,7 +684,6 @@ export class BoxEditSession {
       selectedIndices: membership?.selectedIndices ?? null,
       expectedIndices: selection?.indices.slice() ?? null,
       addedIndices: membership?.addedIndices ?? new Uint32Array(0),
-      surfacePoints: this.surfacePoints,
     });
   }
 
@@ -763,7 +706,7 @@ export class BoxEditSession {
 
   /** The handle nearest the pointer in screen space, within the pick radius. */
   private pickFace(event: PointerEvent): BoxFace | null {
-    if (this.surfaceBrush || this.poseBlocked || this.applying) return null;
+    if (this.poseBlocked || this.applying) return null;
     const rect = this.options.domElement.getBoundingClientRect();
     let best: { face: BoxFace; distance: number } | null = null;
     for (const face of BOX_FACES) {
@@ -778,7 +721,7 @@ export class BoxEditSession {
   }
 
   private readonly onPointerDown = (event: PointerEvent): void => {
-    if (this.disposed || this.surfaceBrush || event.button !== 0) return;
+    if (this.disposed || event.button !== 0) return;
     const face = this.pickFace(event);
     if (!face) {
       if (this.toggleCandidateAt(event)) {
@@ -808,7 +751,7 @@ export class BoxEditSession {
   };
 
   private readonly onPointerMove = (event: PointerEvent): void => {
-    if (this.disposed || this.surfaceBrush) return;
+    if (this.disposed) return;
     const drag = this.drag;
     if (!drag) {
       const face = this.pickFace(event);
@@ -838,7 +781,7 @@ export class BoxEditSession {
   };
 
   private readonly onKeyDown = (event: KeyboardEvent): void => {
-    if (this.disposed || this.surfaceBrush || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (this.disposed || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
     const target = event.target;
     if (target instanceof HTMLElement && target.closest("input, textarea, button, [contenteditable='true']")) {
       if (event.key === "Escape") { event.preventDefault(); this.cancel(); }

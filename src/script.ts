@@ -63,13 +63,14 @@ import type { SampleCellProbe } from "./diagnostics/records";
 import type { NormalizedBox } from "./diagnostics/types";
 import { GaussianObjectHighlighter } from "./utils/gaussianObjectHighlighter";
 import { liftCluster } from "./utils/clusterLifter";
-import { defaultGaussianMaskColor } from "./utils/gaussianMaskManager";
-import { isNonLodSplat } from "./utils/gaussianIndexSupport";
+import { defaultGaussianMaskColor, GaussianMaskManager } from "./utils/gaussianMaskManager";
+import { isNonLodSplat, nonLodSplatRejectionReason } from "./utils/gaussianIndexSupport";
 import { dispatchGeminiInference, isDemoInferenceSuppressed } from "./utils/inferenceSuppression";
 import type { SelectedMultiViewObject } from "./demo/multiViewDetection.ts";
 import { FloatingObjectPill, type TransformGizmoMode } from "./viewer/FloatingObjectPill.ts";
 import { BoxEditSession, type BoxEditCaptureView, type BoxEditResult } from "./viewer/BoxEditSession.ts";
 import { ManualOutlineSession } from "./viewer/ManualOutlineSession.ts";
+import { sampleManualDepthSeeds } from "./viewer/manualDepthSeeds.ts";
 import { openManualAnnotationDetails, type ManualObjectDetails } from "./viewer/ManualAnnotationDetails.ts";
 import {
   boxContainsSurface,
@@ -231,10 +232,22 @@ interface ViewerAnnotation {
   /** The box was hand-edited; a later detection must not replace it silently. */
   manualBox?: boolean;
   surfacePoints?: readonly THREE.Vector3[];
+  manualSelectionIds?: Uint32Array;
   cardElement?: HTMLElement;
   dimensionsElement?: HTMLElement;
   manualCard?: { label: HTMLButtonElement; title: HTMLElement; details: HTMLElement };
   worldGeneration: number;
+  surfaceViews?: import("./segmentation/multiViewGaussianLifter.ts").ViewObservation[];
+  surfaceInput?: {
+    ids: Uint32Array; centers: Float32Array; scales: Float32Array;
+    quaternions: Float32Array; opacities: Float32Array;
+    splatWorldMatrix: Float64Array; sceneGeneration: number;
+    observations: import("./segmentation/multiViewGaussianLifter.ts").ViewObservation[];
+    obb?: OBB;
+  };
+  surfaceSeedOverlay?: THREE.Points<THREE.BufferGeometry, THREE.PointsMaterial>;
+  surfaceSeedsVisible?: boolean;
+  clearManualSurfacePreview?: () => void;
 }
 
 interface SupportedTransformMember {
@@ -651,9 +664,6 @@ export class SplatViewer {
     }
   }
 
-  private readonly pickManualSurface = (x: number, y: number): THREE.Vector3 | null =>
-    this.splatRay(x, y)?.intersection?.point ?? null;
-
   private reviewManualBox(obb: OBB, points?: readonly THREE.Vector3[], details?: ManualObjectDetails): void {
     this.manualBoxReview = new BoxEditSession({
       scene: this.scene,
@@ -666,14 +676,13 @@ export class SplatViewer {
       color: SplatViewer.CHAT_SELECTED_COLOR,
       captures: [],
       selection: null,
-      surfaceBrush: { points, hitSurface: this.pickManualSurface },
       previewSplat: this.currentSplat && isNonLodSplat(this.currentSplat) ? this.currentSplat : undefined,
       poseBlocked: false,
       setControlsLocked: this.createAnnotationCameraLock(),
       onResetPose: () => null,
-      onApply: ({ obb: reviewed, surfacePoints }) => {
+      onApply: ({ obb: reviewed }) => {
         this.closeManualBoxReview();
-        this.enterManualObjectDetails(reviewed, surfacePoints, details);
+        this.enterManualObjectDetails(reviewed, points, details);
       },
       onCancel: () => this.closeManualBoxReview(),
     });
@@ -834,10 +843,292 @@ export class SplatViewer {
   private closeManualAnnotationCard(): void {
     const annotation = this.openedManualAnnotation;
     if (!annotation) return;
+    annotation.clearManualSurfacePreview?.();
     annotation.manualCard?.label.setAttribute("aria-expanded", "false");
     if (annotation.cardElement) annotation.cardElement.style.display = "none";
     if (annotation.helper) annotation.helper.visible = false;
     this.openedManualAnnotation = null;
+  }
+
+  private addManualSurfaceAction(annotation: ViewerAnnotation, card: HTMLElement, closeButton: HTMLButtonElement): void {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "close-btn";
+    button.textContent = "Extract Surface";
+    const status = document.createElement("p");
+    status.className = "surface-extraction-preview";
+    status.setAttribute("role", "status");
+    status.hidden = true;
+    const seedButton = document.createElement("button");
+    seedButton.type = "button";
+    seedButton.className = "close-btn";
+    seedButton.textContent = "Preview Depth Seeds";
+    seedButton.hidden = true;
+    const seedStatus = document.createElement("p");
+    seedStatus.className = "surface-extraction-preview";
+    seedStatus.setAttribute("role", "status");
+    seedStatus.hidden = true;
+    const brushButtons = (["add", "subtract"] as const).map((mode) => {
+      const control = document.createElement("button");
+      control.type = "button";
+      control.className = "close-btn";
+      control.textContent = mode === "add" ? "Add Gaussians" : "Subtract Gaussians";
+      control.hidden = true;
+      control.addEventListener("click", (event) => {
+        event.stopPropagation();
+        const error = this.beginManualSelectionBrush(annotation, mode, () => button.click());
+        if (error) status.textContent = error;
+      });
+      return control;
+    });
+    let revision = 0;
+    let preview: GaussianMaskManager | undefined;
+
+    const clearSeeds = () => {
+      const points = annotation.surfaceSeedOverlay;
+      points?.removeFromParent();
+      points?.geometry.dispose();
+      points?.material.dispose();
+      annotation.surfaceSeedOverlay = undefined;
+    };
+    const clear = () => {
+      revision++;
+      clearSeeds();
+      preview?.dispose();
+      preview = undefined;
+      annotation.surfaceInput = undefined;
+      button.disabled = false;
+      status.hidden = true;
+      seedButton.disabled = false;
+      seedButton.hidden = true;
+      seedStatus.hidden = true;
+      for (const control of brushButtons) {
+        control.disabled = false;
+        control.hidden = true;
+      }
+    };
+    annotation.clearManualSurfacePreview = clear;
+
+    button.addEventListener("click", async (event) => {
+      event.stopPropagation();
+      clear();
+      const request = revision;
+      const splat = this.currentSplat;
+      const box = annotation.worldObb;
+      const current = () => request === revision && this.openedManualAnnotation === annotation &&
+        this.currentSplat === splat && annotation.worldGeneration === this.worldGeneration;
+      status.hidden = false;
+      if (!splat || !box || !current()) {
+        status.textContent = "Extraction unavailable. Open a saved annotation with a fitted box in the current scene.";
+        return;
+      }
+      const unsupported = nonLodSplatRejectionReason(splat);
+      if (unsupported) {
+        status.textContent = `Extraction unavailable: ${unsupported}.`;
+        return;
+      }
+
+      button.disabled = true;
+      status.textContent = "Resolving Gaussians inside the annotation box…";
+      const obb = new OBB(box);
+      try {
+        // The box initializes the selection until a brush commits exact membership.
+        const indices = annotation.manualSelectionIds ??
+          (await liftCluster(splat, obb, { minOpacity: 0.05 })).indices;
+        if (!current()) return;
+        const candidates = new Set(indices);
+        const ids: number[] = [];
+        const centers = new Float32Array(indices.length * 3);
+        const scales = new Float32Array(indices.length * 3);
+        const quaternions = new Float32Array(indices.length * 4);
+        const opacities = new Float32Array(indices.length);
+        if (candidates.size) splat.forEachSplat((id, center, scale, quaternion, opacity) => {
+          if (!candidates.delete(id)) return;
+          const index = ids.length;
+          ids.push(id);
+          center.toArray(centers, index * 3);
+          scale.toArray(scales, index * 3);
+          quaternion.toArray(quaternions, index * 4);
+          opacities[index] = opacity;
+        });
+        if (!ids.length) {
+          status.textContent = "Resolved 0 Gaussians. Adjust the annotation box and try again.";
+          return;
+        }
+
+        const mask = await GaussianMaskManager.create(splat, { strength: 0.58 });
+        if (!current()) {
+          mask.dispose();
+          return;
+        }
+        preview = mask;
+        mask.setLabelColor(1, [0.02, 0.72, 0.94]);
+        mask.replaceLabel(1, ids);
+        annotation.surfaceInput = {
+          ids: Uint32Array.from(ids),
+          centers: centers.subarray(0, ids.length * 3),
+          scales: scales.subarray(0, ids.length * 3),
+          quaternions: quaternions.subarray(0, ids.length * 4),
+          opacities: opacities.subarray(0, ids.length),
+          splatWorldMatrix: new Float64Array(splat.matrixWorld.elements),
+          sceneGeneration: annotation.worldGeneration,
+          observations: [],
+          obb,
+        };
+        status.textContent = `Resolved ${ids.length.toLocaleString()} Gaussians. Selection shown in cyan.`;
+        seedButton.hidden = false;
+        for (const control of brushButtons) control.hidden = false;
+      } catch (error) {
+        if (!current()) return;
+        preview?.dispose();
+        preview = undefined;
+        console.error("[manual-surface] Could not preview the selection:", error);
+        status.textContent = "Could not preview the Gaussian selection. Try Extract Surface again.";
+      } finally {
+        if (current()) button.disabled = false;
+      }
+    });
+
+    seedButton.addEventListener("click", async (event) => {
+      event.stopPropagation();
+      const splat = this.currentSplat;
+      const input = annotation.surfaceInput;
+      const box = input?.obb;
+      if (!splat || !box || input.sceneGeneration !== this.worldGeneration ||
+          this.openedManualAnnotation !== annotation) return;
+      const request = revision;
+      const current = () => request === revision && this.currentSplat === splat &&
+        this.worldGeneration === input.sceneGeneration && this.openedManualAnnotation === annotation;
+
+      clearSeeds();
+      seedButton.disabled = true;
+      for (const control of brushButtons) control.disabled = true;
+      seedStatus.hidden = false;
+      seedStatus.textContent = "Sampling depth from the current camera…";
+      try {
+        // Preserve the click-time pose while raycasts yield between batches.
+        this.camera.updateWorldMatrix(true, false);
+        const camera = this.camera.clone(false);
+        this.camera.matrixWorld.decompose(camera.position, camera.quaternion, camera.scale);
+        camera.updateMatrixWorld(true);
+        splat.updateWorldMatrix(true, false);
+        const result = await sampleManualDepthSeeds(box, camera,
+          (u, v) => this.splatRay(u, v, camera)?.intersection?.point ?? null, current);
+        if (!result || !current()) return;
+
+        const { points, sampled, missed, rejected } = result;
+        if (points.length) {
+          const toLocal = splat.matrixWorld.clone().invert();
+          const geometry = new THREE.BufferGeometry().setFromPoints(points.map((point) => point.applyMatrix4(toLocal)));
+          const material = new THREE.PointsMaterial({
+            color: 0xff3bd4, size: 6, sizeAttenuation: false,
+            transparent: true, depthTest: false, depthWrite: false,
+          });
+          const overlay = new THREE.Points(geometry, material);
+          overlay.name = "manual-depth-seeds";
+          overlay.renderOrder = 1000;
+          splat.add(overlay);
+          annotation.surfaceSeedOverlay = overlay;
+        }
+        const detail = points.length ? "Seeds shown in magenta." : "Aim at the tabletop and preview again.";
+        seedStatus.textContent = `Accepted ${points.length} of ${sampled} rays · ${missed} missed · ${rejected} outside box. ${detail}`;
+      } catch (error) {
+        if (!current()) return;
+        console.error("[manual-surface] Could not preview depth seeds:", error);
+        seedStatus.textContent = "Could not preview depth seeds. Try again.";
+      } finally {
+        if (current()) {
+          seedButton.disabled = false;
+          for (const control of brushButtons) control.disabled = false;
+        }
+      }
+    });
+
+    card.insertBefore(button, closeButton);
+    for (const control of brushButtons) card.insertBefore(control, closeButton);
+    card.insertBefore(seedButton, closeButton);
+    card.appendChild(status);
+    card.appendChild(seedStatus);
+  }
+
+  private beginManualSelectionBrush(
+    annotation: ViewerAnnotation,
+    mode: "add" | "subtract",
+    refreshPreview: () => void,
+  ): string | undefined {
+    const splat = this.currentSplat;
+    const input = annotation.surfaceInput;
+    const box = input?.obb;
+    const card = annotation.cardElement;
+    const current = () => this.currentSplat === splat && this.worldGeneration === input?.sceneGeneration &&
+      this.openedManualAnnotation === annotation && annotation.surfaceInput === input;
+    if (!splat || !input || !box || !card || !current() || this.brushSession || this.boxEditSession ||
+      this.manualOutline || this.manualBoxReview || this.manualDetailsDialog) {
+      return "Open the manual annotation and run Extract Surface before brushing.";
+    }
+    if (splat.worldModifiers?.length || splat.skinning || splat.covSplats ||
+      (splat as SplatMesh & { rgbaDisplaceEdits?: unknown }).rgbaDisplaceEdits) {
+      return "Brushing requires unmodified Gaussian centers.";
+    }
+    const canvas = this.renderer.domElement;
+    const viewport = canvas.getBoundingClientRect();
+    if (viewport.width <= 0 || viewport.height <= 0 ||
+      Math.abs(this.camera.aspect - viewport.width / viewport.height) > 1e-3) {
+      return "Brushing requires the camera projection to match the canvas.";
+    }
+    const identity = new THREE.Matrix4();
+    const getWorld = () => {
+      splat.updateWorldMatrix(true, false);
+      return splat.matrixWorld;
+    };
+    const capturedWorld = getWorld().clone();
+    const hasClaim = (id: number) => (this.objectHighlighter?.mask.getClaimingLabels(id).length ?? 0) > 0;
+    const apply = (ids: Uint32Array, validate: () => boolean) => {
+      if (!validate() || this.brushSession !== session) {
+        session.setError("The selection changed. Reopen the brush and try again.");
+        return;
+      }
+      annotation.manualSelectionIds = ids;
+      this.endBrush(annotation, { reopen: true });
+      refreshPreview();
+    };
+    const session = new SubtractBrushSession({
+      scene: this.scene,
+      camera: this.camera,
+      domElement: canvas,
+      label: annotation.label ?? "Object",
+      mode,
+      committedIds: input.ids,
+      ids: mode === "subtract" ? input.ids : new Uint32Array(),
+      localCenters: mode === "subtract" ? input.centers : new Float32Array(),
+      labelDelta: identity,
+      splatWorld: capturedWorld,
+      getCurrentLabelDelta: () => identity,
+      getCurrentSplatWorld: getWorld,
+      isCurrent: current,
+      setControlsLocked: this.createAnnotationCameraLock(),
+      onApply: (result, validate) => apply(result.selectedIndices, validate),
+      onApplyAdd: (result, validate) => {
+        if (result.addedIndices.some(hasClaim)) {
+          session.setError("Another annotation claimed a pending addition. Refresh candidates and try again.");
+          return;
+        }
+        const ids = new Uint32Array(result.expectedIndices.length + result.addedIndices.length);
+        ids.set(result.expectedIndices);
+        ids.set(result.addedIndices, result.expectedIndices.length);
+        apply(ids.sort(), validate);
+      },
+      onRefreshCandidates: async (margin) => {
+        if (!current()) throw new Error("The selection changed. Reopen the brush.");
+        const lifted = await liftCluster(splat, box, { margin, minOpacity: 0.05, includePositions: true });
+        if (!current() || !capturedWorld.equals(getWorld())) throw new Error("The scene changed during candidate refresh.");
+        return filterAdditionBrushCandidates(lifted, input.ids, hasClaim);
+      },
+      onCancel: () => this.endBrush(annotation, { reopen: true }),
+    });
+    this.brushSession = session;
+    this.brushAnnotation = annotation;
+    card.style.display = "none";
   }
 
   private editManualAnnotationDetails(annotation: ViewerAnnotation): void {
@@ -1066,6 +1357,10 @@ export class SplatViewer {
     }
     if (options.notifyInventory !== false) this.chatController?.inventoryChanged();
     annotation.element.remove();
+    annotation.surfaceSeedOverlay?.removeFromParent();
+    annotation.surfaceSeedOverlay?.geometry.dispose();
+    annotation.surfaceSeedOverlay?.material.dispose();
+    annotation.surfaceSeedOverlay = undefined;
     annotation.pill?.dispose();
     this.apartments = this.apartments.filter((item) => item.id !== annotation.apartmentId);
     // Dev diagnostics: drop this annotation's 3D diagnostic objects (records stay).
@@ -1271,13 +1566,14 @@ export class SplatViewer {
   public splatRay(
     normalizedX: number,
     normalizedY: number,
+    camera: THREE.PerspectiveCamera = this.camera,
   ): { ray: THREE.Ray; intersection: THREE.Intersection | null } | null {
     // 1. Convert normalized 0-1 to NDC (-1 to 1)
     const ndcX = normalizedX * 2 - 1;
     const ndcY = -(normalizedY * 2 - 1);
 
     const raycaster = new THREE.Raycaster();
-    raycaster.setFromCamera(new THREE.Vector2(ndcX, ndcY), this.camera);
+    raycaster.setFromCamera(new THREE.Vector2(ndcX, ndcY), camera);
 
     // 2. Intersect with the SplatMesh
     if (this.currentSplat) {
@@ -1317,11 +1613,12 @@ export class SplatViewer {
       import("./segmentation/multiViewGaussianLifter.ts"),
       import("./demo/multiViewToLifterViews.ts"),
     ]);
+    const frozenViews = buildLifterViewsFromSelection(selected);
     if (!current()) return null;
     const lift = await liftMultiViewGaussians({
       splat,
       worldGeneration: generation,
-      views: buildLifterViewsFromSelection(selected),
+      views: frozenViews,
       peerObjects: buildPeerLifterViewsFromSelection(selected),
       options: {
         consensus: "scored",
@@ -1368,6 +1665,7 @@ export class SplatViewer {
         ...(owner ? { liftedIndices: indices, transformObjectId: selectionKey, initialObb: worldObb } : {}),
         sourceObjectId: objectId,
         sourceResponseId: responseId,
+        ...(owner ? { surfaceViews: frozenViews } : {}),
         suppressHighlight: true,
         persistMetadata: !previous,
         notifyInventory: false,
@@ -1626,6 +1924,141 @@ export class SplatViewer {
       ...(manualDetails ? { manualCard: { label: labelButton, title, details: manualDetails } } : {}),
       worldGeneration: this.worldGeneration,
     };
+    if (import.meta.env.DEV && manual && options.worldObb) {
+      this.addManualSurfaceAction(annotation, card, closeBtn);
+    }
+    if (import.meta.env.DEV && annotation.surfaceViews) {
+      const extractButton = document.createElement("button");
+      extractButton.type = "button";
+      extractButton.className = "close-btn";
+      extractButton.textContent = "Extract Surface";
+      extractButton.style.marginRight = "6px";
+      const preview = document.createElement("p");
+      preview.className = "surface-extraction-preview";
+      preview.style.cssText = "margin:8px 0 0;font-size:12px;white-space:pre-line";
+      const seedButton = document.createElement("button");
+      seedButton.type = "button";
+      seedButton.className = "close-btn";
+      seedButton.textContent = "Generate Depth Seeds";
+      seedButton.style.marginRight = "6px";
+      const overlayButton = document.createElement("button");
+      overlayButton.type = "button";
+      overlayButton.className = "close-btn";
+      overlayButton.textContent = "Show Seeds";
+      overlayButton.style.marginRight = "6px";
+      const seedBudget = document.createElement("input");
+      seedBudget.type = "number";
+      seedBudget.min = "1";
+      seedBudget.max = "16";
+      seedBudget.step = "1";
+      seedBudget.value = "8";
+      seedBudget.title = "Depth seed rays per usable view (1–16)";
+      seedBudget.setAttribute("aria-label", "Depth seed rays per view");
+      seedBudget.style.cssText = "width:42px;margin-right:6px";
+      extractButton.addEventListener("click", (event) => {
+        event.stopPropagation();
+        const splat = this.currentSplat;
+        if (!splat || annotation.worldGeneration !== this.worldGeneration) {
+          preview.textContent = "Extraction unavailable: annotation belongs to a stale scene.";
+          annotation.surfaceInput = undefined;
+          return;
+        }
+        const unsupported = nonLodSplatRejectionReason(splat);
+        if (unsupported) {
+          preview.textContent = `Extraction unavailable: ${unsupported}.`;
+          annotation.surfaceInput = undefined;
+          return;
+        }
+        const ids = annotation.liftedIndices?.slice() ?? new Uint32Array();
+        if (!ids.length || !annotation.worldObb || !annotation.surfaceViews?.length) {
+          preview.textContent = "Extraction unavailable: no usable Gaussian membership, fitted OBB, or frozen views.";
+          annotation.surfaceInput = undefined;
+          return;
+        }
+        const lookup = new Map<number, number>();
+        ids.forEach((id, index) => lookup.set(id, index));
+        const centers = new Float32Array(ids.length * 3);
+        const scales = new Float32Array(ids.length * 3);
+        const quaternions = new Float32Array(ids.length * 4);
+        const opacities = new Float32Array(ids.length);
+        const found = new Uint8Array(ids.length);
+        splat.forEachSplat((id, center, scale, quaternion, opacity) => {
+          const index = lookup.get(id);
+          if (index === undefined) return;
+          centers.set([center.x, center.y, center.z], index * 3);
+          scales.set([scale.x, scale.y, scale.z], index * 3);
+          quaternions.set([quaternion.x, quaternion.y, quaternion.z, quaternion.w], index * 4);
+          opacities[index] = opacity;
+          found[index] = 1;
+        });
+        const resolved = found.reduce((sum, value) => sum + value, 0);
+        if (!resolved) {
+          preview.textContent = "Extraction unavailable: none of the committed storage IDs resolve in this splat.";
+          annotation.surfaceInput = undefined;
+          return;
+        }
+        splat.updateMatrixWorld(true);
+        annotation.surfaceInput = {
+          ids, centers, scales, quaternions, opacities,
+          splatWorldMatrix: new Float64Array(splat.matrixWorld.elements),
+          sceneGeneration: this.worldGeneration,
+          observations: annotation.surfaceViews,
+          obb: annotation.worldObb,
+        };
+        const views = annotation.surfaceViews.filter((view) => view.visible && (view.mask || view.bboxNormalized));
+        preview.textContent = `Selected ${ids.length} · resolved ${resolved}\nViews: ${views.map((view) => `${view.view}${view.mask ? " (mask)" : " (box)"}`).join(", ") || "none"}`;
+      });
+      seedButton.addEventListener("click", async (event) => {
+        event.stopPropagation();
+        const input = annotation.surfaceInput;
+        const splat = this.currentSplat;
+        if (!input || !splat || input.sceneGeneration !== this.worldGeneration || annotation.worldGeneration !== this.worldGeneration) {
+          preview.textContent = "Run Extract Surface first; its input must belong to the current scene.";
+          return;
+        }
+        const ids = annotation.liftedIndices;
+        const capturedIds = input.ids;
+        const idsMatch = () => Boolean(ids && ids.length === capturedIds.length && ids.every((id, i) => id === capturedIds[i]));
+        const current = () => this.annotations.includes(annotation) && this.currentSplat === splat &&
+          this.worldGeneration === input.sceneGeneration && annotation.surfaceInput === input && idsMatch();
+        seedButton.disabled = true;
+        preview.textContent = "Casting bounded depth seed rays…";
+        const { generateDepthSeeds } = await import("./segmentation/depthSeeds.ts");
+        const requestedBudget = Number(seedBudget.value);
+        const perView = Number.isFinite(requestedBudget) ? Math.max(1, Math.min(16, Math.floor(requestedBudget))) : 8;
+        seedBudget.value = String(perView);
+        const result = await generateDepthSeeds(splat, input.observations, input.obb!, this.worldGeneration, { perView, isCurrent: current });
+        if (!current()) { seedButton.disabled = false; return; }
+        annotation.surfaceSeedOverlay?.removeFromParent();
+        annotation.surfaceSeedOverlay?.geometry.dispose();
+        annotation.surfaceSeedOverlay?.material.dispose();
+        const geometry = new THREE.BufferGeometry();
+        geometry.setAttribute("position", new THREE.Float32BufferAttribute(result.seeds.flatMap((seed) => [seed.localPosition.x, seed.localPosition.y, seed.localPosition.z]), 3));
+        const points = new THREE.Points(geometry, new THREE.PointsMaterial({ color: 0xff3bd4, size: 0.045, sizeAttenuation: true, depthTest: false }));
+        points.name = "dev-depth-seeds";
+        points.renderOrder = 1000;
+        splat.add(points);
+        points.visible = false;
+        annotation.surfaceSeedOverlay = points;
+        annotation.surfaceSeedsVisible = false;
+        overlayButton.textContent = "Show Seeds";
+        preview.textContent = result.views.map((view) => `${view.view} (${view.confidence}): sampled ${view.sampled}, accepted ${view.accepted}, missed ${view.missed}, rejected ${view.rejected}`).join("\n") || "No usable frozen views.";
+        seedButton.disabled = false;
+      });
+      overlayButton.addEventListener("click", (event) => {
+        event.stopPropagation();
+        const points = annotation.surfaceSeedOverlay;
+        if (!points) return;
+        points.visible = !points.visible;
+        annotation.surfaceSeedsVisible = points.visible;
+        overlayButton.textContent = points.visible ? "Hide Seeds" : "Show Seeds";
+      });
+      card.insertBefore(extractButton, closeBtn);
+      card.insertBefore(seedButton, closeBtn);
+      card.insertBefore(overlayButton, closeBtn);
+      card.insertBefore(seedBudget, closeBtn);
+      card.appendChild(preview);
+    }
     cardEditBtn?.addEventListener("click", (event) => {
       event.stopPropagation();
       this.beginBoxEdit(annotation);
@@ -2161,10 +2594,7 @@ export class SplatViewer {
       color: annotation.helperBaseColor ?? SplatViewer.CHAT_SELECTED_COLOR,
       captures,
       selection,
-      surfaceBrush: annotation.manualCard
-        ? { points: annotation.surfacePoints, hitSurface: this.pickManualSurface }
-        : undefined,
-      previewSplat: annotation.manualCard && isNonLodSplat(splat) ? splat : undefined,
+      previewSplat: annotation.manualCard && !annotation.manualSelectionIds && isNonLodSplat(splat) ? splat : undefined,
       ...(selection && owner && objectId && liveSelection ? {
         scanCandidates: async (draft: OBB, start: OBB) => {
           const lifted = await liftCluster(splat, draft, {
@@ -2268,7 +2698,7 @@ export class SplatViewer {
         worldObb: obb,
         position: obbTopSurfaceCenter(obb),
         manualBox: true,
-        surfacePoints: result.surfacePoints,
+        surfacePoints: annotation.surfacePoints,
       }, annotation.label ?? "Object", annotation.description, annotation.metadata, dimensions))) {
         session.setError("Could not save the box. Your edits are still here. Try applying again.");
         return;
@@ -2282,7 +2712,6 @@ export class SplatViewer {
       this.syncAnnotationObb(annotation, obb, splat);
       this.rebuildAnnotationHelper(annotation, splat);
       annotation.manualBox = true;
-      if (annotation.manualCard) annotation.surfacePoints = result.surfacePoints;
 
       const dimensionText = annotation.manualCard
         ? SplatViewer.formatManualDimensions(obb)
@@ -2941,6 +3370,7 @@ export class SplatViewer {
     for (const annotation of this.annotations) {
       hide(annotation.helper);
       hide(annotation.transformHelper);
+      if (annotation.manualCard) hide(annotation.surfaceSeedOverlay);
     }
     hide(this.boxEditSession?.group);
     hide(this.manualBoxReview?.group);
@@ -3091,9 +3521,9 @@ export async function loadWorld(url: string) {
 }
 
 // Initial load
-const initialURL = "/Apartment.sog";
+// const initialURL = "/Apartment.sog";
 // const initialURL = "/office_space.sog";
-// const initialURL = "/BiltmoreGaussianSplat.sog";
+const initialURL = "/garden_table.sog";
 void loadWorld(initialURL).catch((error) => console.error("Initial world load failed:", error));
 
 // DEV-only deterministic detection seam; no Gemini request is made by inject().
